@@ -168,3 +168,10 @@ Short events are also logged to logcat under the tag `MotoNav` (never the raw no
 4. Pull them: `adb pull /sdcard/Android/data/dev.motonavhud.app/files/captures ./captures`, then add real strings to the table in `MapsNotificationParserTest`.
 
 Captures contain whatever Maps shows in the notification (street names, destinations), so do not publish them unredacted.
+
+### Verify Vietnamese Google Maps notifications
+
+1. With the phone stationary, set the Maps app language to Vietnamese and use an innocuous public destination. Connect the watch in Demo first to check BLE and rendering independently; then stop Demo and start Maps in two-wheeler mode.
+2. Use the capture steps above to get the first instruction. For additional maneuvers, capture only when safely stopped or have a passenger collect the samples; never handle the phone while riding.
+3. Record Maps version, Android version, language and travel mode. In the sample, keep the original Vietnamese instruction wording, punctuation, field names, distance and type of maneuver. Replace private street/destination names with placeholders. Share only the relevant parser fields (title, text, subtext, expanded text and short critical text if present), not the raw JSON, icons, tags or timestamps.
+4. Add each sanitized sample as an explicitly real regression case in `MapsNotificationParserTest` and run `./gradlew :app:testDebugUnitTest` from `phone-app/`. On the watch, compare the arrow and distance with the same Maps instruction. Check a turn, a roundabout or merge if available, and arrival. Keep synthetic/parser results separate from actual watch results. Turn off recording and clear saved captures after review.
