@@ -159,6 +159,7 @@ test('BLE: connect success KHÔNG bắt đầu MTU/services; chỉ CONNECTED m�
   tr.start()
   assert.deepStrictEqual(m.log[0].slice(0, 2), ['scan', JSON.stringify([{}])]) // mặc định V3
   m.onFound([{ deviceId: 'AA:BB', addressType: 'PUBLIC', data: advWith([]) }])
+  t.mock.timers.tick(cfg.BLE_SCAN_CONNECT_SETTLE_MS)
   m.connectOpts.success()
   assert.ok(!m.log.some((l) => l[0] === 'mtu' || l[0] === 'services'))
   m.dev.onBLEConnectionStateChange(2)
@@ -187,12 +188,13 @@ test('BLE: không có frame trong 8 s => retry, backoff chỉ reset sau frame h�
   const tr = bleT.create({ onMessage: () => { frames++; return true }, onStatus: (s) => st.push(s), onLost: () => lost++ }, m.api)
   tr.start()
   m.onFound([{ deviceId: 'AA:BB', data: advWith([]) }])
+  t.mock.timers.tick(cfg.BLE_SCAN_CONNECT_SETTLE_MS)
   m.dev.onBLEConnectionStateChange(2)
   m.mtuOpts.success({})
   m.svcOpts.success([{ serviceUuid: SVC, characteristics: [{ characteristicUuid: CH }] }])
   const oldDev = m.dev, oldNotify = m.notifyOpts
   oldNotify.success()
-  t.mock.timers.tick(8000)
+  t.mock.timers.tick(cfg.BLE_FIRST_FRAME_MS)
   assert.ok(st.some((s) => /Không có dữ liệu BLE \(MTU\?\)/.test(s)))
   assert.ok(st.some((s) => /thử lại 1s/.test(s)))
   // callback muộn của attempt cũ không được làm gì
@@ -205,6 +207,7 @@ test('BLE: không có frame trong 8 s => retry, backoff chỉ reset sau frame h�
   m.onFound([{ deviceId: 'AA:BB', data: advWith([]) }]) // máy vừa thất bại bị bỏ qua
   assert.strictEqual(m.log.filter((l) => l[0] === 'connect').length, devs)
   m.onFound([{ deviceId: 'AA:BB', data: advWith([]) }, { deviceId: 'CC:DD', data: advWith([]) }]) // xoay sang máy khác
+  t.mock.timers.tick(cfg.BLE_SCAN_CONNECT_SETTLE_MS)
   assert.strictEqual(m.log.filter((l) => l[0] === 'connect').length, devs + 1)
   m.dev.onBLEConnectionStateChange(2)
   m.mtuOpts.success({})
@@ -284,6 +287,7 @@ test('BLE: V3 chỉ nối thiết bị có UUID trong dữ liệu quảng bá; d
   m.onFound([{ deviceId: 'XX', rssi: -80 }, { deviceId: 'YY', rssi: -70, data: new Uint8Array([2, 1, 6]).buffer }])
   assert.ok(!m.log.some((l) => l[0] === 'connect'))
   m.onFound([{ deviceId: 'AA:BB:CC', rssi: -60, addressType: 'RANDOM', data: advWith([]) }])
+  t.mock.timers.tick(cfg.BLE_SCAN_CONNECT_SETTLE_MS)
   assert.ok(m.log.some((l) => l[0] === 'connect'))
   assert.ok(diag.some((d) => d.includes('BB:CC/-60/R')))
   tr.stop()
@@ -296,6 +300,7 @@ test('BLE: state 0 ban đầu (chưa thấy 1/2, <3 s) không retry; 0 sau khi �
     const tr = bleT.create({ onMessage: () => false, onStatus: (s) => st.push(s), onDiag: (d) => diag.push(d), onLost() {} }, m.api)
     tr.start()
     m.onFound([{ deviceId: 'AA:BB', data: advWith([]) }])
+    t.mock.timers.tick(cfg.BLE_SCAN_CONNECT_SETTLE_MS)
     return { m, diag, st, tr }
   }
   let x = go()
@@ -366,17 +371,20 @@ test('BLE: mọi thất bại trước frame đầu (connect.fail, state 0 sau 1
   const peers = () => m.log.filter((l) => l[0] === 'connect').map((l) => l[1])
   tr.start()
   m.onFound([{ deviceId: 'AA:BB', data: advWith([]) }])
+  t.mock.timers.tick(cfg.BLE_SCAN_CONNECT_SETTLE_MS)
   m.connectOpts.fail({}, 5) // connect.fail -> skip=[aa:bb]
   t.mock.timers.tick(1000)
   // batch: AA:BB (đã thất bại) đứng trước CC:DD (mới) => chọn đúng CC:DD kể cả sau SKIP_WAIT
   t.mock.timers.tick(3500)
   m.onFound([{ deviceId: 'AA:BB', data: advWith([]) }, { deviceId: 'CC:DD', data: advWith([]) }])
+  t.mock.timers.tick(cfg.BLE_SCAN_CONNECT_SETTLE_MS)
   assert.deepStrictEqual(peers(), ['AA:BB', 'CC:DD'])
   m.dev.onBLEConnectionStateChange(1)
   m.dev.onBLEConnectionStateChange(0) // ngắt trước frame => skip=[aa:bb, cc:dd]
   t.mock.timers.tick(2000)
   t.mock.timers.tick(3500)
   m.onFound([{ deviceId: 'CC:DD', data: advWith([]) }, { deviceId: 'EE:FF', data: advWith([]) }])
+  t.mock.timers.tick(cfg.BLE_SCAN_CONNECT_SETTLE_MS)
   assert.deepStrictEqual(peers(), ['AA:BB', 'CC:DD', 'EE:FF'])
   m.dev.onBLEConnectionStateChange(2)
   m.mtuOpts.success({})
@@ -385,6 +393,7 @@ test('BLE: mọi thất bại trước frame đầu (connect.fail, state 0 sau 1
   t.mock.timers.tick(3500)
   // cả ba đều đã thất bại, không còn máy mới: sau SKIP_WAIT vẫn chọn lại máy cũ
   m.onFound([{ deviceId: 'EE:FF', data: advWith([]) }])
+  t.mock.timers.tick(cfg.BLE_SCAN_CONNECT_SETTLE_MS)
   assert.deepStrictEqual(peers(), ['AA:BB', 'CC:DD', 'EE:FF', 'EE:FF'])
   tr.stop()
 })
@@ -394,7 +403,7 @@ test('BLE: xoay vòng các máy trong skip theo lần thử lâu nhất (LRU), k
   const m = mockBle()
   const tr = bleT.create({ onMessage: () => false, onStatus() {}, onLost() {} }, m.api)
   const peers = () => m.log.filter((l) => l[0] === 'connect').map((l) => l[1])
-  const batch = () => m.onFound([{ deviceId: 'BB:BB', data: advWith([]) }, { deviceId: 'AA:AA', data: advWith([]) }])
+  const batch = () => { m.onFound([{ deviceId: 'BB:BB', data: advWith([]) }, { deviceId: 'AA:AA', data: advWith([]) }]); t.mock.timers.tick(cfg.BLE_SCAN_CONNECT_SETTLE_MS) }
   tr.start()
   batch() // chưa thử ai -> chọn BB:BB
   m.connectOpts.fail({}, 1) // skip = [bb:bb]
@@ -420,8 +429,8 @@ test('BLE: biến thể quét fail tạm thời hết hạn theo thời gian; sw
   tr.start()
   m.scanOpts.fail({}, 202) // V3 lỗi thoáng qua -> V4
   assert.strictEqual(scans()[1], '[]')
-  t.mock.timers.tick(8000) // V4 không khớp => retry; V3 vẫn đang bị loại
-  t.mock.timers.tick(1000)
+  t.mock.timers.tick(cfg.BLE_SCAN_BURST_MS) // V4 không khớp => retry; V3 vẫn đang bị loại
+  t.mock.timers.tick(cfg.BLE_SCAN_SLEEP_MS)
   assert.notStrictEqual(scans()[2], JSON.stringify([{}]))
   t.mock.timers.tick(70000) // quá TTL: V3 đủ điều kiện trở lại
   for (let i = 0; i < 6; i++) t.mock.timers.tick(15000)
@@ -435,11 +444,13 @@ test('BLE: kết quả khớp nhưng bị skip không hủy hạn quét; hết h
   const tr = bleT.create({ onMessage: () => false, onStatus: (s) => st.push(s), onLost() {} }, m.api)
   tr.start()
   m.onFound([{ deviceId: 'AA:BB', data: advWith([]) }])
+  t.mock.timers.tick(cfg.BLE_SCAN_CONNECT_SETTLE_MS)
   m.connectOpts.fail({}, 1)
   t.mock.timers.tick(1000)
   m.onFound([{ deviceId: 'AA:BB', data: advWith([]) }]) // matched nhưng skip (chưa đủ 3 s)
   assert.strictEqual(m.log.filter((l) => l[0] === 'connect').length, 1)
-  t.mock.timers.tick(8000) // máy skip được giữ lại và thử ở hạn quét
+  t.mock.timers.tick(cfg.BLE_SCAN_BURST_MS) // máy skip được giữ lại và thử ở hạn quét
+  t.mock.timers.tick(cfg.BLE_SCAN_CONNECT_SETTLE_MS)
   assert.strictEqual(m.log.filter((l) => l[0] === 'connect').length, 2)
   m.connectOpts.fail({}, 1)
   assert.ok(st[st.length - 1].includes('thử lại'))
@@ -453,6 +464,7 @@ test('BLE: callback quét muộn (scan fail/kết quả) không phá attempt GAT
   tr.start()
   const lateFail = m.scanOpts.fail, lateFound = m.onFound
   m.onFound([{ deviceId: 'AA:BB', data: advWith([]) }])
+  t.mock.timers.tick(cfg.BLE_SCAN_CONNECT_SETTLE_MS)
   const n = m.log.length
   lateFail({}, 202) // scan fail xếp hàng đến sau khi scanner đã nhả
   lateFound([{ deviceId: 'CC:DD', data: advWith([]) }])
@@ -502,11 +514,13 @@ test('BLE: máy skip chỉ thấy một lần được thử lại sau cửa s�
   const conns = () => m.log.filter((l) => l[0] === 'connect').length
   tr.start()
   m.onFound([{ deviceId: 'AA:BB', data: advWith([]) }])
+  t.mock.timers.tick(cfg.BLE_SCAN_CONNECT_SETTLE_MS)
   m.connectOpts.fail({}, 5)
   t.mock.timers.tick(1000)
   m.onFound([{ deviceId: 'AA:BB', data: advWith([]) }]) // chỉ báo một lần, <3 s
   assert.strictEqual(conns(), 1)
-  t.mock.timers.tick(3000)
+  t.mock.timers.tick(1200)
+  t.mock.timers.tick(cfg.BLE_SCAN_CONNECT_SETTLE_MS)
   assert.strictEqual(conns(), 2)
   tr.stop()
 })
@@ -517,10 +531,12 @@ test('BLE: máy skip giữ lại được thử ở hạn quét nếu chưa tớ
   const tr = bleT.create({ onMessage: () => false, onStatus() {}, onLost() {} }, m.api)
   tr.start()
   m.onFound([{ deviceId: 'AA:BB', data: advWith([]) }])
+  t.mock.timers.tick(cfg.BLE_SCAN_CONNECT_SETTLE_MS)
   m.connectOpts.fail({}, 5)
   t.mock.timers.tick(1000)
   m.onFound([{ deviceId: 'AA:BB', data: advWith([]) }])
-  t.mock.timers.tick(8000)
+  t.mock.timers.tick(cfg.BLE_SCAN_BURST_MS)
+  t.mock.timers.tick(cfg.BLE_SCAN_CONNECT_SETTLE_MS)
   assert.strictEqual(m.log.filter((l) => l[0] === 'connect').length, 2)
   tr.stop()
 })
@@ -535,12 +551,12 @@ test('BLE: pin loại không tính matched; seen > 0 giữ nguyên V3 (không nh
   try {
     tr.start()
     m.onFound([{ deviceId: 'AA:BB', data: advWith([]) }]) // seen=1, pin loại => matched=0
-    t.mock.timers.tick(8000)
-    t.mock.timers.tick(1000)
+    t.mock.timers.tick(cfg.BLE_SCAN_BURST_MS)
+    t.mock.timers.tick(cfg.BLE_SCAN_SLEEP_MS)
     assert.strictEqual(scans()[1], scans()[0]) // scanner vẫn thấy thiết bị => giữ V3 để nối ngay khi ĐT phát BLE
     // Nếu 1 lượt quét không thấy thiết bị nào (seen === 0) mới đổi sang biến thể kế tiếp (V4 = [])
-    t.mock.timers.tick(8000)
-    t.mock.timers.tick(1500)
+    t.mock.timers.tick(cfg.BLE_SCAN_BURST_MS)
+    t.mock.timers.tick(cfg.BLE_SCAN_SLEEP_MS)
     assert.strictEqual(scans()[2], '[]')
     tr.stop()
     // fallback sau 7.9 s vẫn được nguyên hạn quét

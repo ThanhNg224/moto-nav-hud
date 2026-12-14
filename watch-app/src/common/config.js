@@ -27,18 +27,22 @@ module.exports = {
   // Chờ callback setBLEMtuSize tối đa ngần này ms rồi mới khám phá service
   BLE_MTU_WAIT_MS: 1500,
   BLE_FIRST_FRAME_MS: 8000,
-  BLE_CONNECT_TIMEOUT_MS: 6000,
+  BLE_SCAN_BURST_MS: 10000,
+  BLE_SCAN_SLEEP_MS: 1500,
+  BLE_SCAN_CONNECT_SETTLE_MS: 25,
+  // Hạn cho một lần nối và cho bước thiết lập (MTU tối đa 1,5 s + getServices 4-4.8 s trên S5)
+  BLE_CONNECT_TIMEOUT_MS: 8000,
+  BLE_SILENCE_MS: 10000,
   // Link v2 (docs/protocol.md "BLE link v2"); false = luôn dùng v1 (NAV notify)
   BLE_V2: true,
   // Không có HELLO_ACK sau ngần này ms => lùi về v1 trên cùng kết nối
   BLE_HELLO_TIMEOUT_MS: 3000,
   // Chu kỳ ghi KEEPALIVE và số phản hồi lỡ liên tiếp trước khi nối lại
-  BLE_KEEPALIVE_MS: 5000,
+  BLE_KEEPALIVE_MS: 3000,
   BLE_KEEPALIVE_MISS: 3,
-  // Nối thẳng tới điện thoại đã nhận tin gần nhất (bỏ quét); thất bại thì quét như cũ
+  // Nối thẳng tới điện thoại đã nhận tin gần nhất (bỏ quét); thất bại thì xóa peer và quét ngay (0 ms)
   BLE_DIRECT_CONNECT: true,
-  // Hạn cho cả connect+MTU+getServices+CCCD (getServices riêng đã ~4-5 s trên S5); ngắn hơn thì đồng hồ bỏ link phone vẫn giữ
-  BLE_DIRECT_CONNECT_MS: 9000,
+  BLE_DIRECT_CONNECT_MS: 1200,
   // Ghim địa chỉ BLE của điện thoại (vd 'AA:BB:CC:DD:EE:FF'); '' = nhận máy đầu tiên khớp service
   BLE_PINNED_ADDRESS: '',
   // Backoff theo nguyên nhân. Mất link/không thấy máy: ngắn (tối đa 3 s) để nối ngay khi điện thoại vừa bật Google Maps
@@ -47,9 +51,8 @@ module.exports = {
   BLE_BACKOFF_ERROR_MS: [1000, 2000, 3000, 5000],
   // Bluetooth đồng hồ tắt (mã 10001)
   BLE_BACKOFF_BT_OFF_MS: [3000],
-  // THÍ NGHIỆM vòng đời (docs/HANDOFF.md): giữ BLE khi trang bị ẩn (onHide, tắt màn hình)?
-  // 'nav' (mặc định) = giữ khi đang dẫn đường thật; 'always' = luôn giữ; 'never' = hành vi cũ (hủy BLE khi ẩn)
-  BLE_KEEP_ON_HIDE: 'nav',
+  // Giữ BLE khi app nền/tắt màn hình: 'always' để giơ tay lên là thấy dữ liệu ngay, 0 ms reconnect
+  BLE_KEEP_ON_HIDE: 'always',
   // Kênh chẩn đoán: gửi nhật ký của đồng hồ lên phone (CTRL WATCH_LOG 0x16) ngay sau HELLO_ACK rồi mỗi WATCH_LOG_MS khi buffer không rỗng
   WATCH_LOG: true,
   WATCH_LOG_MS: 10000,

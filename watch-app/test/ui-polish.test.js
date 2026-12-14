@@ -46,8 +46,9 @@ function rig(t, onMessage) {
   const tr = bleT.create({ onMessage: onMessage || (() => true), onStatus() {}, onLost() {}, onPhase: (p, c) => ph.push(p + (c ? ':' + c : '')) }, m.api)
   return { m, ph, tr }
 }
-function toSubscribed(m) {
+function toSubscribed(m, t) {
   m.onFound([{ deviceId: 'AA:BB', data: adv() }])
+  if (t) t.mock.timers.tick(cfg.BLE_SCAN_CONNECT_SETTLE_MS)
   m.dev.onBLEConnectionStateChange(2)
   m.mtuOpts.success({})
   m.svcOpts.success([{ serviceUuid: SVC, characteristics: [{ characteristicUuid: CH }] }])
@@ -247,7 +248,7 @@ test('BLE phase: tìm -> nối -> chờ tin -> chỉ frame hợp lệ mới CONN
   const { m, ph, tr } = rig(t, () => accept)
   tr.start()
   assert.deepStrictEqual(ph, ['SEARCHING'])
-  toSubscribed(m)
+  toSubscribed(m, t)
   assert.strictEqual(ph[ph.length - 1], 'CONNECTING')
   m.notifyOpts.success()
   assert.strictEqual(ph[ph.length - 1], 'AWAIT_FRAME')
@@ -271,6 +272,7 @@ test('BLE phase: 10001 = BT_OFF (scan fail, giữ nguyên nhân); lỗi khác/ti
   t.mock.timers.tick(cfg.BLE_BACKOFF_BT_OFF_MS[0]) // backoff riêng khi Bluetooth tắt
   assert.strictEqual(r.ph[r.ph.length - 1], 'BT_OFF:10001') // không nhấp nháy khi quét lại
   r.m.onFound([{ deviceId: 'AA:BB', data: adv() }]) // có kết quả: BT đã bật
+  t.mock.timers.tick(cfg.BLE_SCAN_CONNECT_SETTLE_MS)
   assert.strictEqual(r.ph.includes('SEARCHING'), true)
   assert.strictEqual(r.ph[r.ph.length - 1], 'CONNECTING')
   r.tr.stop()
@@ -296,12 +298,14 @@ test('BLE phase: 10001 = BT_OFF (scan fail, giữ nguyên nhân); lỗi khác/ti
   r = rig(t)
   r.tr.start()
   r.m.onFound([{ deviceId: 'AA:BB', data: adv() }])
-  t.mock.timers.tick(6000)
+  t.mock.timers.tick(cfg.BLE_SCAN_CONNECT_SETTLE_MS)
+  t.mock.timers.tick(cfg.BLE_CONNECT_TIMEOUT_MS)
   assert.strictEqual(r.ph[r.ph.length - 1], 'ERROR:timeout')
   r.tr.stop()
   r = rig(t)
   r.tr.start()
   r.m.onFound([{ deviceId: 'AA:BB', data: adv() }])
+  t.mock.timers.tick(cfg.BLE_SCAN_CONNECT_SETTLE_MS)
   r.m.connectOpts.fail({}, 10001)
   assert.strictEqual(r.ph[r.ph.length - 1], 'BT_OFF:10001')
   r.tr.stop()
@@ -319,7 +323,7 @@ test('BLE phase: 10001 = BT_OFF (scan fail, giữ nguyên nhân); lỗi khác/ti
   // hết hạn chờ frame đầu (đã đóng GATT, chờ backoff) => RETRYING, không AWAIT_FRAME
   r = rig(t)
   r.tr.start()
-  toSubscribed(r.m)
+  toSubscribed(r.m, t)
   r.m.notifyOpts.success()
   assert.strictEqual(r.ph[r.ph.length - 1], 'AWAIT_FRAME')
   t.mock.timers.tick(8000)

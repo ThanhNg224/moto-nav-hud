@@ -442,8 +442,7 @@ import storage from '@system.storage'
 const hud = require('../../common/hud-logic.js')
 const cfg = require('../../common/config.js')
 const haptics = require('../../common/haptics.js')
-const ic = require('../../common/transport-interconnect.js')
-const ble = require('../../common/transport-ble.js')
+const bleHub = require('../../common/ble-hub.js')
 const shortSt = require('../../common/status.js')
 const L = require('../../common/log.js')
 const i18n = require('../../common/i18n.js')
@@ -454,7 +453,7 @@ const BRIGHT_ORDER = ['auto', 'day', 'night']
 
 let live = hud.createState()   // trạng thái tin thật
 let demo = null                // trạng thái chạy thử cục bộ (tách khỏi live); null = không chạy
-let transports = []
+let hubListener = null
 let renderTimer = null
 let renderMs = 0
 let demoTimer = null
@@ -489,7 +488,6 @@ let pageGen = 0
 let visible = false
 let userTouchedPreset = false
 let userTouchedBright = false
-let bleMemory = {}             // sống qua các lần tạo transport: nhớ điện thoại cuối để nối thẳng
 let keptOnHide = false         // BLE được giữ lại khi ẩn (cfg.BLE_KEEP_ON_HIDE)
 let shownAt = 0                // mốc trang hiện (giữ sáng/BLE khi chờ kết nối tối đa WAIT_KEEP_MS)
 let hiddenRx = 0               // số tin hợp lệ nhận khi đang ẩn (bằng chứng BLE sống khi ẩn)
@@ -549,8 +547,16 @@ export default {
     userTouchedBright = false
     this.loadPrefs(my)
     this.captureBrightnessBaseline(my)
-    if (keptOnHide && transports.length) {
+    if (keptOnHide && bleHub.isRunning()) {
       keptOnHide = false
+      const st = bleHub.getState()
+      statusA = st.statusA; statusC = st.statusC; diagC = st.diagC; connPhase = st.connPhase
+      if (hubListener) bleHub.attach(hubListener)
+      this.syncRenderTimer(routeActive || !!demo)
+      if (cfg.DEBUG_STATUS && !tickTimer) {
+        const self = this
+        tickTimer = setInterval(() => { tickN++; self.refreshStatus() }, 1000)
+      }
       hud.beginResumeGrace(live, Date.now())
       L.log('ev show', 'resume_ble=1', 'hidden_rx=' + hiddenRx, 'channel=' + (channel || '-'))
       this.syncMenuLabels()
@@ -560,12 +566,12 @@ export default {
       this.startAll()
     }
   },
-  // Thí nghiệm vòng đời: cfg.BLE_KEEP_ON_HIDE quyết định giữ BLE khi ẩn; màn hình sáng/độ sáng luôn trả lại như cũ
+  // Giữ BLE khi ẩn dựa vào cfg.BLE_KEEP_ON_HIDE; màn hình sáng/độ sáng luôn trả lại như cũ
   onHide() {
     visible = false
     pageGen++
     const waiting = hud.waitingForLink(shortSt.effectivePhase(channel, connPhase), Date.now(), shownAt)
-    if (transports.length && hud.keepBleOnHide(cfg.BLE_KEEP_ON_HIDE, routeActive, waiting)) {
+    if (bleHub.isRunning() && hud.keepBleOnHide(cfg.BLE_KEEP_ON_HIDE, routeActive, waiting)) {
       keptOnHide = true
       hiddenRx = 0
       L.log('ev hide', 'keep_ble=1', 'mode=' + cfg.BLE_KEEP_ON_HIDE, 'waiting=' + (waiting ? 1 : 0), 'phase=' + connPhase)
@@ -575,11 +581,15 @@ export default {
       this.restoreBrightness()
     } else {
       L.log('ev hide', 'keep_ble=0', 'mode=' + cfg.BLE_KEEP_ON_HIDE, 'waiting=' + (waiting ? 1 : 0), 'phase=' + connPhase)
-      this.stopAll(true, 'hide')
+      this.stopAll(true, 'hide', true)
     }
     this.refreshStatus()
   },
-  onDestroy() { visible = false; pageGen++; this.stopAll(true, 'destroy') },
+  onDestroy() {
+    visible = false
+    pageGen++
+    this.stopAll(true, 'destroy', cfg.BLE_KEEP_ON_HIDE === 'never')
+  },
 
   captureBrightnessBaseline(my) {
     const finish = () => {
@@ -677,7 +687,7 @@ export default {
   },
 
   startAll() {
-    this.stopAll(false, 'restart')
+    this.stopAll(false, 'restart', true)
     live = hud.createState()
     routeActive = false
     hud.applyPreset(live, presetKey)
@@ -687,15 +697,15 @@ export default {
     connPhase = 'SEARCHING'
     buzz = haptics.create(vibrator, (e) => { extra = e; this.refreshStatus() })
     const self = this
-    const mk = (m, tag) => m.create({
-      onMessage: (str) => self.onRaw(str, tag),
-      onStatus: (s) => { if (tag === 'A') statusA = s; else statusC = s; self.refreshStatus() },
+    hubListener = {
+      onMessage: (str, tag) => self.onRaw(str, tag),
+      onStatus: (s, tag) => { if (tag === 'A') statusA = s; else statusC = s; self.refreshStatus() },
       onDiag: (d) => { diagC = d; self.refreshStatus() },
-      onPhase: (p) => { if (tag === 'C') { connPhase = p; self.refreshStatus() } },
-      onLost: () => self.onLost(tag)
-    }, undefined, bleMemory)
-    transports = cfg.ENABLE_INTERCONNECT ? [mk(ic, 'A'), mk(ble, 'C')] : [mk(ble, 'C')]
-    transports.forEach((t) => { try { t.start() } catch (e) { extra = 'start ' + e } })
+      onPhase: (p) => { connPhase = p; self.refreshStatus() },
+      onLost: (tag) => self.onLost(tag),
+      onStartError: (e) => { extra = 'start ' + e }
+    }
+    bleHub.attach(hubListener)
     this.syncRenderTimer(false)
     tickN = 0
     if (cfg.DEBUG_STATUS) {
@@ -714,12 +724,12 @@ export default {
     renderTimer = setInterval(() => this.render(), want)
   },
 
-  stopAll(release, reason) {
-    L.log('stopAll', 'reason=' + (reason || '-'), 'release=' + (release ? 1 : 0), 'phase=' + connPhase, 'ble=' + transports.length)
+  stopAll(release, reason, stopHub) {
+    L.log('stopAll', 'reason=' + (reason || '-'), 'release=' + (release ? 1 : 0), 'phase=' + connPhase, 'ble=' + (bleHub.isRunning() ? 1 : 0))
     L.persist(true)
     keptOnHide = false
-    transports.forEach((t) => { try { t.stop() } catch (e) {} })
-    transports = []
+    if (hubListener) { bleHub.detach(hubListener); hubListener = null }
+    if (stopHub) bleHub.stop()
     if (renderTimer) { clearInterval(renderTimer); renderTimer = null; renderMs = 0 }
     if (tickTimer) { clearInterval(tickTimer); tickTimer = null }
     this.stopDemo()
@@ -799,7 +809,7 @@ export default {
     if (!visible && keptOnHide && !routeActive) {
       // BLE giữ lúc ẩn chỉ vì đang chờ kết nối: hết WAIT_KEEP_MS mà vẫn chưa nối thì nhả (pin)
       const ph = shortSt.effectivePhase(channel, connPhase)
-      if (ph !== 'CONNECTED_IDLE' && !hud.waitingForLink(ph, now, shownAt)) { this.stopAll(true, 'wait_expired'); return }
+      if (ph !== 'CONNECTED_IDLE' && !hud.waitingForLink(ph, now, shownAt)) { this.stopAll(true, 'wait_expired', true); return }
     }
     const st = demo || live
     const ev = hud.tick(st, now)

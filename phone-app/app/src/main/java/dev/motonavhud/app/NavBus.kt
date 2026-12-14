@@ -100,6 +100,8 @@ object NavBus {
     /** elapsedRealtime của lần notify gửi thành công gần nhất; 0 = chưa có. */
     @Volatile var lastFrameAtMs = 0L
     @Volatile var linkConnects = 0
+    /** Chế độ hiển thị do watch gửi lên qua CTRL COMMAND 0x01: 0 = tiết kiệm pin HUD, 1 = bản đồ đầy đủ. */
+    @Volatile var watchMode = 0
     /** Lý do/mã GATT của lần ngắt gần nhất, ví dụ `status=19 REMOTE_USER_TERMINATED` hoặc `drop:keepalive status=22 ...`. */
     @Volatile var lastDisconnect = ""
     @Volatile var linkStatsProvider: (() -> String)? = null

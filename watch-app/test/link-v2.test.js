@@ -156,6 +156,7 @@ const frame = (q, size) => F.encodeFrame(F.KIND.NAV, q & 0xFF, te(JSON.stringify
 
 function toV2(t, m, opts) {
   m.onFound([{ deviceId: 'AA:BB', addressType: 'RANDOM', data: advWith() }])
+  t.mock.timers.tick(cfg.BLE_SCAN_CONNECT_SETTLE_MS)
   m.dev.onBLEConnectionStateChange(2)
   m.mtuOpts.success()
   m.svcOpts.success(opts && opts.services || V2_SERVICES)
@@ -214,9 +215,8 @@ test('v2: lỡ BLE_KEEPALIVE_MISS phản hồi liên tiếp => đóng và nối 
   const c = m.log.filter((l) => l[0] === 'connect')
   assert.deepStrictEqual(c[c.length - 1], ['connect', 'AA:BB', 'RANDOM'])
   assert.strictEqual(m.log.filter((l) => l[0] === 'scan').length, scans) // không quét
-  // nối thẳng thất bại => lần sau quét
+  // nối thẳng thất bại => xóa peer và quét ngay (0 ms)
   m.connectOpts.fail({}, 10012)
-  t.mock.timers.tick(cfg.BLE_BACKOFF_ERROR_MS[1])
   assert.strictEqual(m.log.filter((l) => l[0] === 'scan').length, scans + 1)
   tr.stop()
 })
@@ -288,6 +288,7 @@ test('MTU: callback không về thì sau BLE_MTU_WAIT_MS vẫn khám phá servic
   const tr = bleT.create({ onMessage: () => true, onStatus() {}, onLost() {} }, m.api)
   tr.start()
   m.onFound([{ deviceId: 'AA:BB', data: advWith() }])
+  t.mock.timers.tick(cfg.BLE_SCAN_CONNECT_SETTLE_MS)
   m.dev.onBLEConnectionStateChange(2)
   t.mock.timers.tick(cfg.BLE_MTU_WAIT_MS - 1)
   assert.ok(!m.log.some((l) => l[0] === 'services'))
@@ -341,7 +342,7 @@ test('nối thẳng thành công rồi rớt lần nữa => vẫn nối thẳng 
   tr.stop()
 })
 
-test('cold start: peer đã lưu được nạp => nối thẳng trước; thất bại => quét; frame đầu lưu peer', (t) => {
+test('cold start: peer đã lưu được nạp => nối thẳng trước; thất bại => xóa peer và quét ngay (0 ms); frame đầu lưu peer', (t) => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
   const kv = { peer: JSON.stringify({ id: 'AA:BB', addressType: 'RANDOM' }) }
   const sets = []
@@ -356,18 +357,19 @@ test('cold start: peer đã lưu được nạp => nối thẳng trước; thấ
   assert.deepStrictEqual(m.log[m.log.length - 1], ['connect', 'AA:BB', 'RANDOM'])
   assert.strictEqual(m.log.filter((l) => l[0] === 'scan').length, 0)
   t.mock.timers.tick(cfg.BLE_DIRECT_CONNECT_MS)
-  t.mock.timers.tick(cfg.BLE_BACKOFF_ERROR_MS[0])
+  assert.strictEqual(mem.peer, null)
+  assert.strictEqual(kv.peer, '')
   assert.strictEqual(m.log.filter((l) => l[0] === 'scan').length, 1)
   toV2(t, m)
   m.writeOpts.success()
   rx(m, DATA, new Uint8Array([0x11, 2, 23, 0]))
   for (const p of frame(1)) rx(m, DATA, p)
-  assert.deepStrictEqual(sets, ['peer'])
+  assert.deepStrictEqual(sets, ['peer', 'peer'])
   assert.deepStrictEqual(JSON.parse(kv.peer), { id: 'AA:BB', addressType: 'RANDOM' })
   tr.stop()
 })
 
-test('nối thẳng: getServices chậm ~5 s vẫn thành công, không quét', (t) => {
+test('nối thẳng: getServices chậm ~4.5 s vẫn thành công, không quét', (t) => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
   const kv = { peer: JSON.stringify({ id: 'AA:BB', addressType: 'RANDOM' }) }
   const store = { get(o) { o.success(kv[o.key] || o.default); o.complete() }, set() {} }
@@ -377,9 +379,9 @@ test('nối thẳng: getServices chậm ~5 s vẫn thành công, không quét', 
   t.mock.timers.tick(200)
   m.dev.onBLEConnectionStateChange(2)
   m.mtuOpts.success()
-  t.mock.timers.tick(5000) // getServices chậm; vượt hạn 3 s cũ và BLE_CONNECT_TIMEOUT_MS tính từ lúc nối
+  t.mock.timers.tick(3000) // getServices chậm; trong hạn BLE_CONNECT_TIMEOUT_MS tính từ lúc nối
   m.svcOpts.success(V2_SERVICES)
-  t.mock.timers.tick(1500)
+  t.mock.timers.tick(1000)
   m.notifyOpts.success()
   m.writeOpts.success()
   rx(m, DATA, new Uint8Array([0x11, 2, 23, 0]))
@@ -389,7 +391,7 @@ test('nối thẳng: getServices chậm ~5 s vẫn thành công, không quét', 
   tr.stop()
 })
 
-test('nối thẳng quá hạn: disconnect + close thiết bị TRƯỚC khi quét', (t) => {
+test('nối thẳng quá hạn: disconnect + close thiết bị TRƯỚC khi quét ngay (0 ms)', (t) => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
   const kv = { peer: JSON.stringify({ id: 'AA:BB', addressType: 'RANDOM' }) }
   const store = { get(o) { o.success(kv[o.key] || o.default); o.complete() }, set() {} }
@@ -400,8 +402,28 @@ test('nối thẳng quá hạn: disconnect + close thiết bị TRƯỚC khi qu�
   const names = m.log.map((l) => l[0])
   assert.ok(names.indexOf('dev.disconnect') > names.indexOf('connect'))
   assert.ok(names.indexOf('dev.close') > names.indexOf('dev.disconnect'))
-  assert.strictEqual(names.indexOf('scan'), -1)
-  t.mock.timers.tick(cfg.BLE_BACKOFF_ERROR_MS[0])
-  assert.ok(m.log.map((l) => l[0]).indexOf('scan') > names.indexOf('dev.close'))
+  assert.ok(names.indexOf('scan') > names.indexOf('dev.close'))
+  tr.stop()
+})
+
+test('v2.1: nhận khung 16 KB (KIND.VECTOR/IMAGE) qua onFrame và gửi COMMAND qua sendCommand', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  const m = mock(); const frames = []
+  const tr = bleT.create({
+    onMessage: () => true,
+    onFrame: (kind, payload) => frames.push({ kind, len: payload.length }),
+    onStatus() {}, onLost() {}
+  }, m.api)
+  tr.start()
+  toV2(t, m)
+  m.writeOpts.success()
+  rx(m, DATA, new Uint8Array([0x11, 2, 247, 0]))
+  const big = new Uint8Array(12000)
+  for (let i = 0; i < big.length; i++) big[i] = i & 0xFF
+  for (const p of F.encodeFrame(F.KIND.VECTOR, 15, big, 244)) rx(m, DATA, p)
+  assert.deepStrictEqual(frames, [{ kind: F.KIND.VECTOR, len: 12000 }])
+  assert.strictEqual(tr.sendCommand(1, 1), true)
+  m.writeOpts.success() // flush ACK
+  assert.deepStrictEqual(m.writes[m.writes.length - 1].b, [0x15, 1, 1])
   tr.stop()
 })

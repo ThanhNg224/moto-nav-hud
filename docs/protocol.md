@@ -1,4 +1,4 @@
-# Phone-to-watch data contract (v2.0)
+# Phone-to-watch data contract (v2.1)
 
 This is the single source of truth for the data contract between `phone-app/` (Android) and `watch-app/` (Xiaomi watch quick app). It is written for developers of either app. Any change to the contract must be made in this file first.
 
@@ -10,6 +10,7 @@ This is the single source of truth for the data contract between `phone-app/` (A
 - **v1.4 (2026-11-25, app 0.4.2):** payload unchanged. Changed the source-age rules for `k=1` (10 to 65 s of silence is "stale", not data loss) and the deadline after which the phone falls back to `k=0`.
 - **v1.5 (2026-11-25):** payload unchanged. Long stops (for example at a red light) no longer lose guidance: the phone keeps `k=1` for up to 600 s while the Maps notification is still present (confirmed every 3 s, without refreshing `a`), and the watch reports `k=1` data lost only when source age exceeds 660 s.
 - **v2.0 (2026-12-11):** BLE link layer v2 (see [BLE link v2](#ble-link-v2)): a watch-to-phone WRITE characteristic (hello, ack, keepalive, commands), a DATA notify characteristic with framed, chunked, CRC32-checked messages, and version negotiation with v1 fallback. The NAV JSON payload below is unchanged (`v` stays 1) and is carried as message kind NAV.
+- **v2.1 (2026-12-14):** BLE link stability & Phase 2 readiness: `AdvertisingSet` kept alive across connections with 2 s post-subscribe resume & 30 s idle health check; keepalive tightened to 3 s (watch); phone drops a silent peer after 45 s; priority lanes `CTRL > NAV > MAP` with preemptable `MAP`; watch reassembly limit raised to 16384 bytes; `COMMAND` `0x01 MODE` (`0` = battery-saver HUD, `1` = full map).
 
 ## Payload
 
@@ -142,7 +143,7 @@ All multi-byte integers are little-endian. Byte 0 of every CTRL and DATA packet 
 - `frameId` increments per frame per peer and wraps at 255.
 - **Packet size:** before the phone has seen `onMtuChanged` for the peer every DATA packet is at most 20 bytes (`chunkSize = 16`); after it, at most `min(MTU - 3, 512)` bytes (`chunkSize = packet size - 4`).
 - **Message kinds** (`kind`): `0x01` NAV (payload = the v1 JSON above, UTF-8, at most 180 bytes, same truncation rules), `0x02` VECTOR (reserved, Phase 4), `0x03` IMAGE (reserved, Phase 4). A watch ignores kinds it does not know (after the CRC check).
-- **Watch reassembly:** a META starts a new frame and abandons any incomplete one. A CHUNK with another `frameId`, an out-of-range or duplicate `idx`, or a wrong length is dropped. When all chunks are present the watch checks the CRC; a mismatch drops the frame. A META whose `totalLen` exceeds 4096 bytes or whose fields are inconsistent is dropped.
+- **Watch reassembly:** a META starts a new frame and abandons any incomplete one. A CHUNK with another `frameId`, an out-of-range or duplicate `idx`, or a wrong length is dropped. When all chunks are present the watch checks the CRC; a mismatch drops the frame. A META whose `totalLen` exceeds 16384 bytes or whose fields are inconsistent is dropped.
 
 ### Watch -> phone packets (CTRL)
 
@@ -151,7 +152,7 @@ All multi-byte integers are little-endian. Byte 0 of every CTRL and DATA packet 
 | `0x10` | HELLO | `[0x10, version u8]` (this spec: 2) | 2 |
 | `0x12` | KEEPALIVE | `[0x12, seq u8]` | 2 |
 | `0x14` | ACK | `[0x14, frameId u8, status u8]` (`0` = frame accepted by CRC, `1` = CRC mismatch) | 3 |
-| `0x15` | COMMAND | `[0x15, cmd u8, arg i8]`: `cmd 0x01` MODE (`arg` = mode id), `0x02` ZOOM (`arg` = step, signed). Reserved for Phase 4: the phone logs and ignores them | 3 |
+| `0x15` | COMMAND | `[0x15, cmd u8, arg i8]`: `cmd 0x01` MODE (`arg` = `0` battery-saver HUD, `1` full map), `0x02` ZOOM (`arg` = step, signed). | 3 |
 | `0x16` | WATCH_LOG | `[0x16, seq u8, utf8 text...]`: optional diagnostics. `text` is at most 120 bytes of ASCII lines `<t_ms_since_app_start> <event> <k=v>...` separated by `\n`; `seq` increments per packet (wraps at 255). The phone logs each line as event `watch_log seq=<n> <line>` (at most 20 lines per second, excess dropped) and otherwise ignores it. A phone that predates this type rejects the write as malformed (`ctrl_reject`); the watch then stops sending logs for that connection | 2-122 |
 
 **Diagnostic channel (WATCH_LOG).** The watch console is not visible, so the watch mirrors its own log lines (scan, connect, MTU, getServices, CCCD, hello_ack, retry with backoff, hide/show) into a ring buffer of at most 60 lines (100 ASCII characters each, oldest dropped on overflow; MAC addresses masked, no user data). It flushes the buffer in order right after `HELLO_ACK`, then every `WATCH_LOG_MS` (10 s) while connected and the buffer is not empty. WATCH_LOG writes have the lowest priority: they go out only when no HELLO/ACK/KEEPALIVE write is queued. Like any CTRL write it counts as proof of life on the phone.
@@ -159,21 +160,21 @@ All multi-byte integers are little-endian. Byte 0 of every CTRL and DATA packet 
 ### Sending rules (phone)
 
 - At most one notification in flight for the whole GATT server; the next packet is sent only after `onNotificationSent`. Per peer, control replies go before frame packets.
-- **Latest wins:** each peer holds at most one frame being sent plus one pending NAV builder. A new NAV state replaces the pending builder; a frame already started is finished (no mid-frame abort, unless the peer stalls). The JSON is built when its frame starts, so `a` is fresh.
+- **Priority & Latest wins:** per peer on `DATA`, priority is `CTRL` (`HELLO_ACK`, `KEEPALIVE_ACK`) > `NAV` (`0x01`) > `MAP` (`0x02` VECTOR / `0x03` IMAGE). Each peer holds at most one frame being sent, one pending `NAV` builder, and one pending `MAP` payload (latest wins for both). A `NAV` frame already started is finished (unless the peer stalls); an in-progress `MAP` frame with more than 4 packets remaining is preempted when a newer `NAV` or `MAP` frame is waiting (when ≤ 4 packets remain, it finishes first to avoid starving `MAP` under 1 Hz `NAV` heartbeats). Phase 2 map producers must also pace `MAP` frame size/cadence to negotiated MTU/throughput. Single-packet `CTRL` replies are sent ahead of frame packets without aborting an in-progress frame on the watch reassembler. The `NAV` JSON is built when its frame starts, so `a` is fresh.
 - **Stall:** if `onNotificationSent` does not arrive within 2000 ms the phone releases the slot, drops the rest of that frame and continues with the newest state (retry). After 2 consecutive stalls on the same peer it disconnects **only that peer** (`cancelConnection`) and resumes advertising. The GATT server is never rebuilt for a stall and the service never stops itself because of BLE delivery problems.
-- **Keepalive (phone side):** any CTRL write refreshes the peer. A v2 peer silent for more than 45000 ms is disconnected (`cancelConnection`) and advertising resumes. Confirmed notifies (`onNotificationSent` success) do NOT keep the peer alive: a watch app frozen by the OS (screen off) keeps its BLE link and keeps acking notifications at the link layer, so only CTRL writes prove the app is alive; a zombie link would stop advertising and the woken watch could never reconnect. The watch writes every 5 s (ACKs for NAV frames count too), so 45 s is 9 intervals of margin for a screen-on watch. Truly dead peers are also caught by the BLE supervision timeout / disconnect callbacks. Diagnostics: `ctrl_rx` events (first CTRL write after link_up, then at most one per 10 s) and `ctrl_gap_max_ms` / `ctrl_silent_ms` in `link_stats`. v1 peers have no keepalive.
-- **Advertising:** stopped while at least one watch is subscribed; restarted (minimum 1000 ms between starts) when a peer disconnects, when a silent peer is dropped, and when Bluetooth turns back on.
+- **Keepalive (phone side):** any CTRL write refreshes the peer. A v2 peer silent for more than 45000 ms is disconnected (`cancelConnection`) and advertising resumes. Confirmed notifies (`onNotificationSent` success) do NOT keep the peer alive: a watch app frozen by the OS (screen off) keeps its BLE link and keeps acking notifications at the link layer, so only CTRL writes prove the app is alive; a zombie link would keep the watch from ever seeing the phone as newly connectable. The watch writes every 3 s (ACKs for NAV frames count too). 45 s (not 12 s) lets a normal screen-off survive: the OS freezes the watch app, so a shorter limit drops the link on every screen-off and the reconnect needs a 17-60 s cold scan. Truly dead peers are also caught by the BLE supervision timeout / disconnect callbacks. Diagnostics: `ctrl_rx` events (first CTRL write after link_up, then at most one per 10 s) and `ctrl_gap_max_ms` / `ctrl_silent_ms` in `link_stats`. v1 peers have no keepalive.
+- **Advertising:** uses `AdvertisingSet` (legacy connectable+scannable, low-latency ~100 ms interval, high TX power) kept alive across connections (with legacy `startAdvertising` fallback if unsupported). If the BT controller disables advertising upon connection/subscribe, the phone re-enables it after 2000 ms (`POST_SUBSCRIBE_ADV_RESUME_DELAY_MS`) and runs a 30 s idle health check (`IDLE_ADV_HEALTH_CHECK_MS`), restarting the advertising set cleanly if hardware disabled it.
 - GATT status codes on connection changes are logged with names: `0` SUCCESS, `8` CONN_TIMEOUT, `19` REMOTE_USER_TERMINATED, `22` LOCAL_HOST_TERMINATED, `133` GATT_ERROR; all lead to the same per-peer cleanup and advertising restart.
 
 ### Watch rules (v2)
 
-- Write `KEEPALIVE` every 5000 ms (`BLE_KEEPALIVE_MS`) after `HELLO_ACK`; if `BLE_KEEPALIVE_MISS` (3) consecutive keepalives get no `KEEPALIVE_ACK`, close the connection and reconnect. Any valid frame received from the phone counts as proof of life and clears the miss count, so a busy-but-alive link never self-disconnects.
+- Write `KEEPALIVE` every 3000 ms (`BLE_KEEPALIVE_MS`) after `HELLO_ACK`; if `BLE_KEEPALIVE_MISS` (3) consecutive keepalives get no `KEEPALIVE_ACK`, close the connection and reconnect. Any valid frame received from the phone counts as proof of life and clears the miss count, so a busy-but-alive link never self-disconnects.
 - Write `ACK` for every completed frame. CTRL writes are serialized (one at a time).
 - Every NAV payload goes through the same `z`/`q` filter as v1; the 3 s staleness rule is unchanged.
-- Remember the last phone that delivered a valid frame and connect to it directly (no scan) on the next attempt; if that fails, scan as in v1.
+- Remember the last phone that delivered a valid frame and connect to it directly (no scan, 1200 ms timeout) on the next attempt; if that fails, immediately clear the cached peer and scan (0 ms delay, 25 ms settle between stopping scan and calling `connect`).
 - Reconnect backoff depends on the cause: link loss (`BLE_BACKOFF_MS`), errors (`BLE_BACKOFF_ERROR_MS`), Bluetooth off (`BLE_BACKOFF_BT_OFF_MS`).
 
 ### Zombie link guards (v0.5.6)
 
-- Watch direct connect deadline (`BLE_DIRECT_CONNECT_MS` = 9000) covers connect + MTU + getServices + CCCD; every failure path disconnects and closes the GATT device (log `dev close why=...`) before retry/scan.
+- Watch direct connect deadline (`BLE_DIRECT_CONNECT_MS` = 1200) covers only the connect until the link is up; setup (MTU + getServices + CCCD) is bounded by `BLE_CONNECT_TIMEOUT_MS` (8000, since getServices alone takes 4-4.8 s on the S5); every failure path disconnects and closes the GATT device (log `dev close why=...`) before retry/scan.
 - Phone drops a peer that has not subscribed (CCCD) or written CTRL within 15 s of connect: event `peer_drop reason=no_subscribe`, then advertising resumes.

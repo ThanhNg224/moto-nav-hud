@@ -90,12 +90,13 @@ const logWrites = (m) => m.writes.filter((w) => w.b[0] === 0x16)
 test('transport: HELLO_ACK xả toàn bộ buffer (thứ tự), ACK/keepalive không bị chặn, rồi mỗi chu kỳ khi còn dòng mới', (t) => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
   cfg.WATCH_LOG = true
-  cfg.WATCH_LOG_MS = 3000 // < BLE_KEEPALIVE_MS/BLE_FIRST_FRAME_MS: chu kỳ xả tới trước watchdog im lặng
+  cfg.WATCH_LOG_MS = 2000 // < BLE_KEEPALIVE_MS: chu kỳ xả tới trước keepalive/watchdog
   L.clear()
   const m = mock()
   const tr = bleT.create({ onMessage: () => true, onStatus() {}, onLost() {} }, m.api)
   tr.start()
   m.onFound([{ deviceId: 'AA:BB:CC:DD:EE:FF', addressType: 'RANDOM', data: advWith() }])
+  t.mock.timers.tick(cfg.BLE_SCAN_CONNECT_SETTLE_MS)
   m.dev.onBLEConnectionStateChange(2)
   m.mtuOpts.success()
   m.svcOpts.success(V2_SERVICES)
@@ -144,6 +145,7 @@ test('transport: ghi WATCH_LOG thất bại (phone cũ) -> ngừng gửi log tro
   const tr = bleT.create({ onMessage: () => true, onStatus() {}, onLost() {} }, m.api)
   tr.start()
   m.onFound([{ deviceId: 'AA:BB:CC:DD:EE:FF', addressType: 'RANDOM', data: advWith() }])
+  t.mock.timers.tick(cfg.BLE_SCAN_CONNECT_SETTLE_MS)
   m.dev.onBLEConnectionStateChange(2)
   m.mtuOpts.success(); m.svcOpts.success(V2_SERVICES); m.notifyOpts.success()
   m.writeOpts.success()

@@ -1,7 +1,12 @@
 <script>
+const bleHub = require('./common/ble-hub.js')
+
 export default {
   onCreate() {
     console.log('app created')
+  },
+  onDestroy() {
+    bleHub.stop()
   }
 }
 </script>

@@ -159,25 +159,31 @@ class NavForegroundService : Service() {
         )
         transports += ble
         val err = ble.start()
+        var btOffAtStart = false
+        var transientErr: String? = null
         if (err != null) {
-            // Lỗi không phục hồi được lúc khởi động (Bluetooth tắt, thiếu quyền...): dừng gọn, giữ lý do trên UI.
-            NavBus.autoStartGate.onBleExhausted(NavBus.mapsState.k != NavState.K_IDLE)
-            keepStopReason = true
-            if (getSystemService(BluetoothManager::class.java)?.adapter?.isEnabled == false) {
-                markStop("bt_off")
-                NavBus.setBle(BleState.BT_OFF, "không khởi động được: $err", err)
-            } else {
+            val btDisabled = getSystemService(BluetoothManager::class.java)?.adapter?.isEnabled == false
+            val unrecoverable = err.startsWith("thiếu quyền") || err == "máy không có Bluetooth" || err == "máy không hỗ trợ BLE advertising"
+            if (unrecoverable) {
+                NavBus.autoStartGate.onBleExhausted(NavBus.mapsState.k != NavState.K_IDLE)
+                keepStopReason = true
                 markStop("error")
                 NavBus.setBle(BleState.ERROR_STOPPED, "không khởi động được: $err", err)
+                NavBus.changed()
+                stopSelf()
+                return
             }
-            NavBus.changed()
-            stopSelf()
-            return
+            btOffAtStart = btDisabled
+            if (!btDisabled) transientErr = err
         }
         created = true
         active = true
         NavBus.logEvent("svc_start reason=${NavBus.startReason}")
-        NavBus.setBle(BleState.STARTING, "đang khởi động BLE")
+        when {
+            btOffAtStart -> NavBus.setBle(BleState.BT_OFF, "Bluetooth đã tắt, chờ bật lại")
+            transientErr != null -> onBleFailure(ble.currentGeneration, transientErr)
+            else -> NavBus.setBle(BleState.STARTING, "đang khởi động BLE")
+        }
         NavBus.warning = ""
         NavBus.warnCode = WarnCode.NONE
         NavBus.autoStartGate.onServiceStarted()
@@ -437,7 +443,7 @@ class NavForegroundService : Service() {
         handler.removeCallbacks(tick)
         if (created) {
             runCatching { unregisterReceiver(btReceiver) }
-            ble.stop()
+            ble.stop(releaseThread = true)
         }
         wakeLock?.let { if (it.isHeld) it.release() }
         NavBus.autoStartGate.onServiceStopped()

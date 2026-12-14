@@ -94,6 +94,7 @@ function create(cb, api, memory, store) {
   var retryTimer = null
   var watchdog = null
   var skipTimer = null
+  var settleTimer = null
   var gotFrame = false
   var skip = []       // địa chỉ đã thất bại ở lần thử trước: ưu tiên máy khác
   var curAddr = ''
@@ -204,6 +205,7 @@ function create(cb, api, memory, store) {
     scanTok++   // vô hiệu hóa mọi callback quét còn treo
     stopTicker()
     if (skipTimer) { clearTimeout(skipTimer); skipTimer = null }
+    if (settleTimer) { clearTimeout(settleTimer); settleTimer = null }
     if (sc) {
       try { if (id != null) sc.unsubscribeBLEDeviceFind(id) } catch (e) {}
       try { sc.stopBLEScan() } catch (e) {}
@@ -310,23 +312,42 @@ function create(cb, api, memory, store) {
       L.log('ev link_down', 'reason=' + aw, 'proto=' + proto, counters())
       lostCb()
     }
-    if (direct) L.log('direct failed', aw)
-    if (direct) directTried = true   // nối thẳng thất bại trước khi có tin: lần sau quét
+    if (direct && String(errCode) !== P.BT_OFF_CODE) {
+      fallbackFromDirect(why)
+      return
+    }
     direct = false
     proto = ''
     if (!running) return
-    var wait = backoffFor(kind, errCode, retry)
+    var wait = kind === 'scan_sleep' ? (cfg.BLE_SCAN_SLEEP_MS || 1500) : backoffFor(kind, errCode, retry)
     retry++
     lastWhy = why
     phase = ''
     setPhase(String(errCode) === P.BT_OFF_CODE ? P.PHASE.BT_OFF
-      : (kind === 'search' ? P.PHASE.SEARCHING : (kind === 'error' ? P.PHASE.ERROR : P.PHASE.RETRYING)), errCode)
+      : (kind === 'search' || kind === 'scan_sleep' ? P.PHASE.SEARCHING : (kind === 'error' ? P.PHASE.ERROR : P.PHASE.RETRYING)), errCode)
     L.log('retry', aw, 'backoff=' + wait + 'ms n=' + retry)
     L.persist(true)
     diag()
     status(why + ' thử lại ' + Math.round(wait / 1000) + 's')
     if (retryTimer) clearTimeout(retryTimer)
     retryTimer = setTimeout(begin, wait)
+  }
+
+  // Nối thẳng thất bại: xóa peer đã nhớ và chuyển ngay sang quét (0 ms delay, không backoff).
+  function fallbackFromDirect(why) {
+    L.log('direct failed', ascii(why))
+    closeAttempt('direct_fail')
+    direct = false
+    directTried = true
+    proto = ''
+    mem.peer = null
+    if (ps) { try { ps.set({ key: PEER_KEY, value: '' }) } catch (e) {} }
+    if (!running) return
+    lastWhy = why
+    phase = ''
+    setPhase(P.PHASE.SEARCHING)
+    status('đang tìm điện thoại')
+    begin()
   }
 
   function arm(my, ms, why, kind, errCode) {
@@ -369,7 +390,15 @@ function create(cb, api, memory, store) {
         found = true
         curAddr = norm(r.deviceId)
         releaseScanner()
-        connect(my, r.deviceId, r.addressType)
+        var settleMs = cfg.BLE_SCAN_CONNECT_SETTLE_MS || 0
+        if (settleMs > 0) {
+          settleTimer = setTimeout(guard(my, function () {
+            settleTimer = null
+            connect(my, r.deviceId, r.addressType)
+          }), settleMs)
+        } else {
+          connect(my, r.deviceId, r.addressType)
+        }
       }
       subId = sc.subscribeBLEDeviceFind({
         callback: sguard(function (results) {
@@ -436,9 +465,9 @@ function create(cb, api, memory, store) {
               if (nv >= 0) curV = nv
               else resetVariants()
             }
-            scheduleRetry('không thấy máy (' + seen + ' kq)', 'search')
+            scheduleRetry('không thấy máy (' + seen + ' kq)', 'scan_sleep')
           } else scheduleRetry('chỉ thấy máy đã thử', 'search')
-        }), cfg.BLE_FIRST_FRAME_MS)
+        }), cfg.BLE_SCAN_BURST_MS || cfg.BLE_FIRST_FRAME_MS)
         var id = VARIANTS[v].id
         var tok = ++scanTok
         L.log('scan start', 'V' + id, 'attempt=' + attempts)
@@ -499,8 +528,8 @@ function create(cb, api, memory, store) {
           sawUp = true
           if (!setupDone) { setupDone = true; status('đã nối'); setup(my, dev) }
         } else if (state === 0) {
-          // state 0 ban đầu/trung gian (chưa thấy 1/2, <3 s sau connect) bỏ qua, chờ tới timeout nối
-          if (!sawUp && stAt < 3000) { L.log('conn state 0 ignored', '@' + stAt + 'ms'); return }
+          // state 0 ban đầu/trung gian (chưa thấy 1/2, <3 s sau connect) bỏ qua khi scan-connect; riêng direct-connect thì fallback ngay
+          if (!sawUp && !direct && stAt < 3000) { L.log('conn state 0 ignored', '@' + stAt + 'ms'); return }
           L.log('peer_disconnect', 'state=0', 'hist=' + stHist.join(','), '@' + stAt + 'ms', 'setup=' + (setupDone ? 1 : 0))
           scheduleRetry('ngắt', 'retry')
         }
@@ -510,7 +539,11 @@ function create(cb, api, memory, store) {
       connType = addressType
       dev.connect({
         success: guard(my, function () { L.log('connect ok'); status('đang nối') }),
-        fail: guard(my, function (data, c) { scheduleRetry('conn ' + code(data, c), 'error', code(data, c)) })
+        fail: guard(my, function (data, c) {
+          var err = code(data, c)
+          if (direct && err !== P.BT_OFF_CODE) { fallbackFromDirect('conn ' + err); return }
+          scheduleRetry('conn ' + err, 'error', err)
+        })
       })
     } catch (e) {
       scheduleRetry('conn ex ' + e, 'error')
@@ -538,7 +571,7 @@ function create(cb, api, memory, store) {
       status('nối')
     }
     setPhase(P.PHASE.CONNECTED_IDLE)
-    arm(my, cfg.BLE_FIRST_FRAME_MS, 'BLE im lặng', 'retry')
+    arm(my, cfg.BLE_SILENCE_MS || cfg.BLE_FIRST_FRAME_MS, 'BLE im lặng', 'retry')
   }
 
   function setup(my, dev) {
@@ -573,7 +606,11 @@ function create(cb, api, memory, store) {
       }
       ka.alive()
       write(F.ack(r.frame.frameId, 0))
-      if (r.frame.kind !== F.KIND.NAV) { L.count('rx.kind' + r.frame.kind); return }
+      if (r.frame.kind !== F.KIND.NAV) {
+        L.count('rx.kind' + r.frame.kind)
+        if (cb.onFrame) { try { cb.onFrame(r.frame.kind, r.frame.payload) } catch (e) {} }
+        return
+      }
       deliver(my, r.frame.payload)
     }
     function enable(ch, onOk) {
@@ -714,6 +751,11 @@ function create(cb, api, memory, store) {
       stopTicker()
       if (retryTimer) { clearTimeout(retryTimer); retryTimer = null }
       closeAttempt('stop')
+    },
+    sendCommand: function (cmd, arg) {
+      if (!running || proto !== 'v2' || !ctrlCh || !device) return false
+      write(F.command(cmd, arg))
+      return true
     }
   }
 }

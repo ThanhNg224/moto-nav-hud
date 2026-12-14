@@ -42,9 +42,11 @@ class LinkScheduler(
         var frameId = 0
         var lastFrameId = -1
         var frameStartAt = 0L
+        var activeKind = 0
         val ctrl = ArrayDeque<ByteArray>()
         val frame = ArrayDeque<ByteArray>()
         var pending: ((Int) -> ByteArray?)? = null
+        var mapPending: Pair<Int, ByteArray>? = null
         val subscribed get() = v1Subscribed || dataSubscribed
         val receiving get() = if (v2) dataSubscribed else v1Subscribed
         val v1Limit get() = minOf(PayloadBuilder.MAX_BYTES, mtu - 3)
@@ -82,8 +84,14 @@ class LinkScheduler(
             p.v1Subscribed = enable
             if (!enable) warnings.remove(id)
         } else {
+            p.engaged = true
             p.dataSubscribed = enable
-            if (!enable) { p.ctrl.clear(); p.frame.clear() }
+            if (!enable) {
+                p.ctrl.clear()
+                p.frame.clear()
+                p.activeKind = 0
+                p.mapPending = null
+            }
         }
         if (inFlight == id && !p.receiving) orphaned = true
         p.pending = if (p.receiving) lastBuild else null
@@ -123,10 +131,21 @@ class LinkScheduler(
         for (p in peers.values) if (p.receiving) p.pending = build
     }
 
+    /** Trạng thái MAP mới (KIND_VECTOR / KIND_IMAGE): latest-wins cho mọi peer v2 đang subscribe DATA. */
+    fun offerMap(kind: Int, payload: ByteArray) {
+        if (payload.isEmpty()) return
+        for (p in peers.values) if (p.v2 && p.dataSubscribed) p.mapPending = kind to payload
+    }
+
     /** Bỏ mọi thứ đang xếp hàng (đổi nguồn demo/live). Gói đang bay không thu hồi được. */
     fun invalidate() {
         lastBuild = null
-        for (p in peers.values) { p.pending = null; p.frame.clear() }
+        for (p in peers.values) {
+            p.pending = null
+            p.mapPending = null
+            p.frame.clear()
+            p.activeKind = 0
+        }
     }
 
     /** Phiên server đóng: quên mọi peer, hàng đợi và slot đang bay. */
@@ -158,16 +177,40 @@ class LinkScheduler(
         if (p.v2) {
             if (!p.dataSubscribed) return null
             p.ctrl.removeFirstOrNull()?.let { return Out(p.id, Channel.DATA, it) }
-            p.frame.removeFirstOrNull()?.let { return Out(p.id, Channel.DATA, it) }
-            val build = p.pending ?: return null
-            p.pending = null
-            val json = build(PayloadBuilder.MAX_BYTES)
-            if (json == null || json.isEmpty()) return null // không vừa 180 (không xảy ra với lõi) hoặc khung lỗi thời
+            // Khung MAP đang gửi dở bị nhường chỗ nếu có NAV hoặc MAP mới hơn đang chờ (trừ khi sắp xong <= 4 gói để tránh lãng phí/đói MAP).
+            if (p.frame.size > 4 && p.activeKind != FrameCodec.KIND_NAV && (p.pending != null || p.mapPending != null)) {
+                p.frame.clear()
+                p.activeKind = 0
+            }
+            p.frame.removeFirstOrNull()?.let {
+                if (p.frame.isEmpty()) p.activeKind = 0
+                return Out(p.id, Channel.DATA, it)
+            }
+            val build = p.pending
+            if (build != null) {
+                p.pending = null
+                val json = build(PayloadBuilder.MAX_BYTES)
+                if (json != null && json.isNotEmpty()) {
+                    p.frameId = (p.frameId + 1) and 0xFF
+                    p.lastFrameId = p.frameId
+                    p.frameStartAt = now
+                    p.activeKind = FrameCodec.KIND_NAV
+                    p.frame.addAll(FrameCodec.encode(FrameCodec.KIND_NAV, p.frameId, json, FrameCodec.packetSize(p.mtu, p.mtuKnown)))
+                    val first = p.frame.removeFirst()
+                    if (p.frame.isEmpty()) p.activeKind = 0
+                    return Out(p.id, Channel.DATA, first)
+                }
+            }
+            val map = p.mapPending ?: return null
+            p.mapPending = null
             p.frameId = (p.frameId + 1) and 0xFF
             p.lastFrameId = p.frameId
             p.frameStartAt = now
-            p.frame.addAll(FrameCodec.encode(FrameCodec.KIND_NAV, p.frameId, json, FrameCodec.packetSize(p.mtu, p.mtuKnown)))
-            return Out(p.id, Channel.DATA, p.frame.removeFirst())
+            p.activeKind = map.first
+            p.frame.addAll(FrameCodec.encode(map.first, p.frameId, map.second, FrameCodec.packetSize(p.mtu, p.mtuKnown)))
+            val first = p.frame.removeFirst()
+            if (p.frame.isEmpty()) p.activeKind = 0
+            return Out(p.id, Channel.DATA, first)
         }
         val build = p.pending ?: return null
         p.pending = null

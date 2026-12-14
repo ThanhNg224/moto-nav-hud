@@ -2,7 +2,7 @@
 var T = { META: 0x01, CHUNK: 0x02, HELLO: 0x10, HELLO_ACK: 0x11, KEEPALIVE: 0x12, KEEPALIVE_ACK: 0x13, ACK: 0x14, COMMAND: 0x15, WATCH_LOG: 0x16 }
 var KIND = { NAV: 0x01, VECTOR: 0x02, IMAGE: 0x03 }
 var VERSION = 2
-var MAX_FRAME = 4096
+var MAX_FRAME = 16384
 var META_LEN = 15
 var CHUNK_HDR = 4
 
@@ -101,6 +101,7 @@ function watchLog(seq, text) {
   return b
 }
 function ack(frameId, status) { return new Uint8Array([T.ACK, frameId & 0xFF, status & 0xFF]) }
+function command(cmd, arg) { return new Uint8Array([T.COMMAND, cmd & 0xFF, arg & 0xFF]) }
 
 // Keepalive phía đồng hồ: tick() mỗi chu kỳ trả {send: seq} hoặc {dead: true} khi đã lỡ `limit` phản hồi liên tiếp.
 function createKeepalive(limit) {
@@ -129,5 +130,5 @@ function createKeepalive(limit) {
 
 module.exports = {
   T: T, KIND: KIND, VERSION: VERSION, MAX_FRAME: MAX_FRAME, crc32: crc32, encodeFrame: encodeFrame,
-  createReassembler: createReassembler, hello: hello, watchLog: watchLog, WATCH_LOG_MAX: WATCH_LOG_MAX, keepalive: keepalive, ack: ack, createKeepalive: createKeepalive
+  createReassembler: createReassembler, hello: hello, watchLog: watchLog, WATCH_LOG_MAX: WATCH_LOG_MAX, keepalive: keepalive, ack: ack, command: command, createKeepalive: createKeepalive
 }

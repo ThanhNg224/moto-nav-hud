@@ -15,12 +15,15 @@ import android.bluetooth.BluetoothStatusCodes
 import android.bluetooth.le.AdvertiseCallback
 import android.bluetooth.le.AdvertiseData
 import android.bluetooth.le.AdvertiseSettings
+import android.bluetooth.le.AdvertisingSet
+import android.bluetooth.le.AdvertisingSetCallback
+import android.bluetooth.le.AdvertisingSetParameters
 import android.bluetooth.le.BluetoothLeAdvertiser
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Handler
-import android.os.Looper
+import android.os.HandlerThread
 import android.os.ParcelUuid
 import android.os.SystemClock
 import androidx.core.content.ContextCompat
@@ -47,7 +50,8 @@ class BlePeripheralServer(
 ) : Transport {
 
     private val lock = Any()
-    private val handler = Handler(Looper.getMainLooper())
+    private var bleThread: HandlerThread? = null
+    private var bleHandler: Handler? = null
     private val sched = LinkScheduler()
     private val stats = LinkStats()
     private val devices = HashMap<String, BluetoothDevice>()
@@ -66,11 +70,29 @@ class BlePeripheralServer(
     private var dataChar: BluetoothGattCharacteristic? = null
     private var advertiser: BluetoothLeAdvertiser? = null
     private var advCallback: AdvertiseCallback? = null
+    private var advSet: AdvertisingSet? = null
+    private var advSetCallback: AdvertisingSetCallback? = null
+    private var advSetStarting = false
+    private var advHardwareEnabled = false
+    private var advDisabledByController = false
     private var advertising = false
     private var advPending: Runnable? = null
+    private var advResumePending: Runnable? = null
+    private var advVerifyPending: Runnable? = null
+    private var advFreshPending: Runnable? = null
     private val advCooldown = Cooldown(ADV_COOLDOWN_MS)
+    private var lastAdvReenableAt = 0L
+    private var lastAdvFreshRestartAt = 0L
+    private var lastAdvHealthCheckAt = 0L
     private var includeName = true
     private var lastWarn: Map<String, Int> = emptyMap()
+
+    private fun ensureBleHandler(): Handler {
+        bleHandler?.let { return it }
+        val t = HandlerThread("MotoNavBle").apply { start() }
+        bleThread = t
+        return Handler(t.looper).also { bleHandler = it }
+    }
 
     init {
         NavBus.linkStatsProvider = { synchronized(lock) { stats.summary() } }
@@ -138,6 +160,7 @@ class BlePeripheralServer(
             }
         }
         try {
+            ensureBleHandler()
             val manager = ctx.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
             val adapter = manager.adapter ?: return "máy không có Bluetooth"
             if (!adapter.isEnabled) return "Bluetooth đang tắt"
@@ -179,21 +202,41 @@ class BlePeripheralServer(
         }
     }
 
-    fun stop(reason: String = "svc_stop") {
+    fun stop(reason: String = "svc_stop", releaseThread: Boolean = false) {
         synchronized(lock) {
             upAt.keys.toList().forEach { linkDown(it, reason) }   // log giải thích việc rớt link khi dừng
             stopLocked()
+            if (releaseThread) {
+                bleThread?.quitSafely()
+                bleThread = null
+                bleHandler = null
+            }
         }
         NavBus.subscribers = 0
         onChange()
     }
 
+    private fun cancelAdvRunnablesLocked() {
+        val h = bleHandler ?: return
+        advPending?.let { h.removeCallbacks(it) }; advPending = null
+        advResumePending?.let { h.removeCallbacks(it) }; advResumePending = null
+        advVerifyPending?.let { h.removeCallbacks(it) }; advVerifyPending = null
+        advFreshPending?.let { h.removeCallbacks(it) }; advFreshPending = null
+    }
+
     private fun stopAdvertisingLocked(reason: String = "stop") {
-        if (advertising || advCallback != null) NavBus.logEvent("adv_stop reason=$reason")
-        advPending?.let { handler.removeCallbacks(it) }
-        advPending = null
+        if (advertising || advCallback != null || advSet != null || advSetCallback != null) {
+            NavBus.logEvent("adv_stop reason=$reason")
+        }
+        cancelAdvRunnablesLocked()
         runCatching { advCallback?.let { advertiser?.stopAdvertising(it) } }
+        runCatching { advSetCallback?.let { advertiser?.stopAdvertisingSet(it) } }
         advCallback = null
+        advSet = null
+        advSetCallback = null
+        advSetStarting = false
+        advHardwareEnabled = false
+        advDisabledByController = false
         advertising = false
     }
 
@@ -227,6 +270,15 @@ class BlePeripheralServer(
         }
     }
 
+    /** Đưa khung bản đồ (KIND_VECTOR / KIND_IMAGE) vào hàng đợi ưu tiên thấp hơn NAV; latest-wins. */
+    fun offerMap(kind: Int, payload: ByteArray) {
+        synchronized(lock) {
+            if (!running) return
+            sched.offerMap(kind, payload)
+            pump()
+        }
+    }
+
     /** Gọi định kỳ (nhịp service): phát hiện notify kẹt và peer v2 im lặng; ghi `link_stats` mỗi phút. */
     fun poll() {
         var changed = false
@@ -249,6 +301,12 @@ class BlePeripheralServer(
                 lastStatsAt = now
                 val (gap, silent) = sched.takeCtrlGaps(now)
                 NavBus.logEvent("${stats.summary()} ctrl_gap_max_ms=$gap ctrl_silent_ms=$silent")
+            }
+            if (now - lastAdvHealthCheckAt >= IDLE_ADV_HEALTH_CHECK_MS) {
+                lastAdvHealthCheckAt = now
+                if (!advHardwareEnabled && !advSetStarting && advPending == null) {
+                    ensureAdvertisingEnabled(generation)
+                }
             }
             if (changed) {
                 updateCount()
@@ -344,22 +402,48 @@ class BlePeripheralServer(
     // Hai lần bắt đầu cách nhau tối thiểu ADV_COOLDOWN_MS (lần sau được hẹn lại, không bị bỏ).
     private fun startAdvertising(gen: Int) {
         val adv = advertiser ?: return
-        if (advertising || advCallback != null || advPending != null || gen != generation) return
+        if (advSetStarting || advSet != null || advCallback != null || advPending != null || gen != generation) return
         val now = SystemClock.elapsedRealtime()
         val wait = advCooldown.waitMs(now)
         if (wait > 0) {
             val r = Runnable {
                 synchronized(lock) {
                     advPending = null
-                    if (running && gen == generation && sched.subscriberCount == 0) startAdvertising(gen)
+                    if (running && gen == generation) startAdvertising(gen)
                 }
                 onChange()
             }
             advPending = r
-            handler.postDelayed(r, wait)
+            ensureBleHandler().postDelayed(r, wait)
             return
         }
         advCooldown.mark(now)
+        val data = AdvertiseData.Builder().setIncludeDeviceName(false).addServiceUuid(ParcelUuid(SERVICE_UUID)).build()
+        val scan = AdvertiseData.Builder().setIncludeDeviceName(includeName).build()
+        val params = AdvertisingSetParameters.Builder()
+            .setLegacyMode(true)
+            .setConnectable(true)
+            .setScannable(true)
+            .setInterval(AdvertisingSetParameters.INTERVAL_LOW)
+            .setTxPowerLevel(AdvertisingSetParameters.TX_POWER_HIGH)
+            .build()
+        val cb = AdvSetCb(gen)
+        advSetCallback = cb
+        advSetStarting = true
+        NavBus.logEvent("adv_set_start mode=fast tx=high name=$includeName")
+        try {
+            adv.startAdvertisingSet(params, data, scan, null, null, cb, ensureBleHandler())
+        } catch (e: Exception) {
+            advSetStarting = false
+            advSetCallback = null
+            NavBus.logEvent("adv_set_fallback err=${e.javaClass.simpleName}")
+            startLegacyAdvertising(gen)
+        }
+    }
+
+    private fun startLegacyAdvertising(gen: Int) {
+        val adv = advertiser ?: return
+        if (advertising || advCallback != null || gen != generation) return
         val settings = AdvertiseSettings.Builder()
             .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
             .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
@@ -380,11 +464,154 @@ class BlePeripheralServer(
         }
     }
 
+    /** Đảm bảo AdvertisingSet đang bật trên phần cứng; gọi dưới [lock]. */
+    private fun ensureAdvertisingEnabled(gen: Int, force: Boolean = false) {
+        if (!running || gen != generation) return
+        val set = advSet
+        if (set == null) {
+            if (advCallback == null && !advSetStarting && advPending == null && advFreshPending == null) {
+                startAdvertising(gen)
+            }
+            return
+        }
+        if (!force && advHardwareEnabled && !advDisabledByController) return
+        val now = SystemClock.elapsedRealtime()
+        if (!force && lastAdvReenableAt > 0L && now - lastAdvReenableAt < MIN_ADV_REENABLE_COOLDOWN_MS) return
+        lastAdvReenableAt = now
+        val h = ensureBleHandler()
+        advVerifyPending?.let { h.removeCallbacks(it) }; advVerifyPending = null
+        try {
+            set.enableAdvertising(true, 0, 0)
+            val verify = Runnable {
+                synchronized(lock) {
+                    advVerifyPending = null
+                    if (running && gen == generation && advSet === set && !advHardwareEnabled) {
+                        restartAdvertisingSetFreshLocked(gen, "verify_timeout")
+                    }
+                }
+            }
+            advVerifyPending = verify
+            h.postDelayed(verify, ADV_ENABLE_VERIFY_MS)
+        } catch (e: Exception) {
+            NavBus.logEvent("adv_reenable_err err=${e.javaClass.simpleName}")
+            restartAdvertisingSetFreshLocked(gen, "reenable_err")
+        }
+    }
+
+    /** Dựng lại AdvertisingSet từ đầu (có cooldown + settle 150 ms). Gọi dưới [lock]. */
+    private fun restartAdvertisingSetFreshLocked(gen: Int, reason: String) {
+        if (!running || gen != generation) return
+        if (advFreshPending != null || advSetStarting) return
+        val now = SystemClock.elapsedRealtime()
+        if (lastAdvFreshRestartAt > 0L && now - lastAdvFreshRestartAt < MIN_ADV_FRESH_RESTART_COOLDOWN_MS) return
+        lastAdvFreshRestartAt = now
+        NavBus.logEvent("adv_fresh_restart reason=$reason")
+        stopAdvertisingLocked("fresh_$reason")
+        val r = Runnable {
+            synchronized(lock) {
+                advFreshPending = null
+                if (running && gen == generation) startAdvertising(gen)
+            }
+            onChange()
+        }
+        advFreshPending = r
+        ensureBleHandler().postDelayed(r, ADV_FRESH_RESTART_SETTLE_MS)
+    }
+
+    private fun schedulePostSubscribeAdvResumeLocked(gen: Int) {
+        val h = ensureBleHandler()
+        advResumePending?.let { h.removeCallbacks(it) }
+        val r = Runnable {
+            synchronized(lock) {
+                advResumePending = null
+                if (running && gen == generation && advSet != null) {
+                    ensureAdvertisingEnabled(gen, force = true)
+                }
+            }
+            onChange()
+        }
+        advResumePending = r
+        h.postDelayed(r, POST_SUBSCRIBE_ADV_RESUME_DELAY_MS)
+    }
+
     private fun restartAdvertising(gen: Int, reason: String = "restart") {
         if (!running || gen != generation) return
-        if (sched.subscriberCount > 0) return
+        if (advSet != null) {
+            ensureAdvertisingEnabled(gen, force = true)
+            return
+        }
+        if (advSetStarting || advFreshPending != null) return
+        if (sched.subscriberCount > 0 && advCallback != null) return
         stopAdvertisingLocked(reason)
         startAdvertising(gen)
+    }
+
+    private inner class AdvSetCb(private val gen: Int) : AdvertisingSetCallback() {
+        override fun onAdvertisingSetStarted(advertisingSet: AdvertisingSet?, txPower: Int, status: Int) {
+            synchronized(lock) {
+                if (gen != generation || this !== advSetCallback) return
+                advSetStarting = false
+                if (status == ADVERTISE_SUCCESS && advertisingSet != null) {
+                    advSet = advertisingSet
+                    advHardwareEnabled = true
+                    advDisabledByController = false
+                    advertising = true
+                    lastAdvHealthCheckAt = SystemClock.elapsedRealtime()
+                    NavBus.logEvent("adv_set_started tx=$txPower")
+                    if (sched.subscriberCount == 0) {
+                        setState(gen, BleState.ADVERTISING, "đang tìm đồng hồ" + if (includeName) "" else " (không kèm tên)")
+                    }
+                } else if (status == ADVERTISE_FAILED_DATA_TOO_LARGE && includeName) {
+                    NavBus.logEvent("adv_set_failed code=$status retry_no_name=true")
+                    includeName = false
+                    advSetCallback = null
+                    advCooldown.reset()
+                    startAdvertising(gen)
+                    return
+                } else if (status == ADVERTISE_FAILED_FEATURE_UNSUPPORTED) {
+                    NavBus.logEvent("adv_set_unsupported fallback=legacy")
+                    advSetCallback = null
+                    startLegacyAdvertising(gen)
+                    return
+                } else {
+                    NavBus.logEvent("adv_set_failed code=$status")
+                    advSetCallback = null
+                    // Đang có đồng hồ nối: không đóng GATT server, để health check thử lại
+                    if (sched.subscriberCount == 0) fail(gen, "quảng bá lỗi (mã $status)")
+                }
+            }
+            onChange()
+        }
+
+        override fun onAdvertisingEnabled(advertisingSet: AdvertisingSet?, enabled: Boolean, status: Int) {
+            synchronized(lock) {
+                if (gen != generation || advertisingSet !== advSet) return
+                val on = enabled && status == ADVERTISE_SUCCESS
+                advHardwareEnabled = on
+                advertising = on
+                if (!on) {
+                    advDisabledByController = true
+                    NavBus.logEvent("adv_set_disabled status=$status")
+                } else {
+                    advDisabledByController = false
+                    advVerifyPending?.let { bleHandler?.removeCallbacks(it) }; advVerifyPending = null
+                    NavBus.logEvent("adv_set_enabled status=$status")
+                }
+            }
+            onChange()
+        }
+
+        override fun onAdvertisingSetStopped(advertisingSet: AdvertisingSet?) {
+            synchronized(lock) {
+                if (gen != generation || advertisingSet !== advSet) return
+                NavBus.logEvent("adv_set_stopped")
+                advSet = null
+                advSetCallback = null
+                advHardwareEnabled = false
+                advertising = false
+            }
+            onChange()
+        }
     }
 
     private inner class AdvCb(private val gen: Int) : AdvertiseCallback() {
@@ -411,7 +638,7 @@ class BlePeripheralServer(
                     includeName = false // tên Bluetooth quá dài: thử lại không kèm tên
                     advCallback = null
                     advCooldown.reset() // thử lại ngay, không tính cooldown
-                    startAdvertising(gen)
+                    startLegacyAdvertising(gen)
                     return
                 }
                 fail(gen, "quảng bá lỗi (mã $errorCode)")
@@ -543,9 +770,14 @@ class BlePeripheralServer(
                 NavBus.logEvent("cccd_write addr=${NavLog.addr(device.address)} char=$ch action=${if (enable) "enable" else "disable"} responseNeeded=$responseNeeded")
                 if (enable && channel == LinkScheduler.Channel.NAV_V1 && !p.v2) linkUp(device.address, "v1")
                 if (!p.subscribed) linkDown(device.address, "unsubscribe")
-                // Đã có đồng hồ subscribe -> dừng quảng bá BLE để tiết kiệm pin radio & giảm nhiễu sóng
+                // Với AdvertisingSet: giữ set sống qua các lần kết nối; nếu controller tắt lúc nối thì bật lại sau 2 s.
+                // Với legacy fallback: dừng quảng bá để tiết kiệm pin, bật lại khi ngắt kết nối.
                 if (enable) {
-                    stopAdvertisingLocked("subscribed")
+                    if (advSet != null) {
+                        if (!advHardwareEnabled || advDisabledByController) schedulePostSubscribeAdvResumeLocked(gen)
+                    } else {
+                        stopAdvertisingLocked("subscribed")
+                    }
                     setState(gen, BleState.CONNECTED, "đã kết nối Watch S5")
                 } else {
                     restartAdvertising(gen, "unsubscribe")
@@ -601,7 +833,10 @@ class BlePeripheralServer(
                             NavBus.logEvent("frame_nack addr=${NavLog.addr(id)} id=${c.frameId} status=${c.status}")
                         }
                     }
-                    is FrameCodec.Control.Command -> NavBus.logEvent("ctrl_command addr=${NavLog.addr(id)} cmd=${c.cmd} arg=${c.arg}")
+                    is FrameCodec.Control.Command -> {
+                        NavBus.logEvent("ctrl_command addr=${NavLog.addr(id)} cmd=${c.cmd} arg=${c.arg}")
+                        if (c.cmd == 1) NavBus.watchMode = c.arg
+                    }
                     is FrameCodec.Control.Keepalive -> Unit
                     is FrameCodec.Control.WatchLog -> for (line in c.lines) {
                         if (rxAt - watchLogWindowAt >= 1000L) { watchLogWindowAt = rxAt; watchLogInWindow = 0 }
@@ -652,6 +887,12 @@ class BlePeripheralServer(
         /** Giá trị trả về của build lambda cho khung đã lỗi thời (nguồn đổi): bỏ, không gửi. */
         val STALE_FRAME = ByteArray(0)
         private const val ADV_COOLDOWN_MS = 1000L
+        private const val POST_SUBSCRIBE_ADV_RESUME_DELAY_MS = 2000L
+        private const val ADV_ENABLE_VERIFY_MS = 1500L
+        private const val ADV_FRESH_RESTART_SETTLE_MS = 150L
+        private const val MIN_ADV_REENABLE_COOLDOWN_MS = 8000L
+        private const val MIN_ADV_FRESH_RESTART_COOLDOWN_MS = 10_000L
+        private const val IDLE_ADV_HEALTH_CHECK_MS = 30_000L
         private const val STATS_INTERVAL_MS = 60_000L
         private const val CTRL_LOG_INTERVAL_MS = 10_000L
         private const val WATCH_LOG_MAX_PER_SEC = 20

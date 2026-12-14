@@ -275,4 +275,61 @@ class LinkSchedulerTest {
         s.subscribe("A", LinkScheduler.Channel.NAV_V1, true, now)
         assertArrayEquals(json(4, 10), s.next(now)!!.bytes)
     }
+
+    @Test fun defaultKeepaliveTimeoutIs45s() {
+        val d = LinkScheduler()
+        d.connect("A", now)
+        d.subscribe("A", LinkScheduler.Channel.DATA, true, now)
+        d.control("A", FrameCodec.Control.Hello(2), now)
+        now += 45_000
+        assertTrue(d.poll(now).isEmpty())
+        now += 1
+        assertEquals(listOf(LinkScheduler.Action.Drop("A", "keepalive", 45_001)), d.poll(now))
+    }
+
+    @Test fun mapPreemptedByNavAndCtrlDoesNotAbortMap() {
+        v2Peer(mtu = 23) // packetSize 20 -> payload 16 bytes/chunk
+        drain() // helloAck
+        val mapBytes = ByteArray(160) { (it and 0xFF).toByte() } // 1 META + 10 CHUNK (> 4 packets remaining)
+        s.offerMap(FrameCodec.KIND_VECTOR, mapBytes)
+        val meta = s.next(now)!!
+        assertEquals(FrameCodec.META, meta.bytes[0])
+        assertEquals(FrameCodec.KIND_VECTOR.toByte(), meta.bytes[1])
+        s.sent(meta.peer, true, now)
+
+        // CTRL keepalive chen vào giữa khung MAP đang gửi nhưng KHÔNG hủy khung MAP
+        s.control("A", FrameCodec.Control.Keepalive(7), now)
+        val kaAck = s.next(now)!!
+        assertArrayEquals(FrameCodec.keepaliveAck(7), kaAck.bytes)
+        s.sent(kaAck.peer, true, now)
+        val chunk0 = s.next(now)!!
+        assertEquals(FrameCodec.CHUNK, chunk0.bytes[0])
+        s.sent(chunk0.peer, true, now)
+
+        // Khi còn > 4 gói và có NAV mới, khung MAP bị nhường chỗ ngay cho NAV
+        s.offer(build(9, 10))
+        val navMeta = s.next(now)!!
+        assertEquals(FrameCodec.META, navMeta.bytes[0])
+        assertEquals(FrameCodec.KIND_NAV.toByte(), navMeta.bytes[1])
+        s.sent(navMeta.peer, true, now)
+        val rest = drain()
+        val navPayload = rest.fold(ByteArray(0)) { a, x -> a + x.bytes.copyOfRange(4, x.bytes.size) }
+        assertArrayEquals(json(9, 10), navPayload)
+    }
+
+    @Test fun mapAlmostDoneFinishesBeforeNav() {
+        v2Peer(mtu = 247) // 1 META + 1 CHUNK (<= 4 packets remaining sau META)
+        drain()
+        val mapBytes = ByteArray(100) { 1 }
+        s.offerMap(FrameCodec.KIND_VECTOR, mapBytes)
+        val meta = s.next(now)!!
+        assertEquals(FrameCodec.KIND_VECTOR.toByte(), meta.bytes[1])
+        s.sent(meta.peer, true, now)
+        s.offer(build(5, 10))
+        val chunk0 = s.next(now)!!
+        assertEquals(FrameCodec.CHUNK, chunk0.bytes[0]) // hoàn tất nốt MAP trước khi gửi NAV
+        s.sent(chunk0.peer, true, now)
+        val navMeta = s.next(now)!!
+        assertEquals(FrameCodec.KIND_NAV.toByte(), navMeta.bytes[1])
+    }
 }
