@@ -138,4 +138,46 @@ class UiLogicTest {
         assertEquals(other, slots[2].place)
         assertEquals(3, quickSlots(emptyList()).size)
     }
+
+    @Test
+    fun linkStateFollowsSubscribersAndProto() {
+        assertEquals(LinkState.CONNECTED_V2, linkState(true, 1, BleState.CONNECTED, "v2"))
+        assertEquals(LinkState.CONNECTED_V1, linkState(true, 1, BleState.CONNECTED, ""))
+        assertEquals(LinkState.ADVERTISING, linkState(true, 0, BleState.ADVERTISING, "v2"))
+        assertEquals(LinkState.IDLE, linkState(false, 1, BleState.CONNECTED, "v2"))
+        assertEquals(LinkState.IDLE, linkState(true, 0, BleState.ERROR_RETRY, ""))
+    }
+
+    @Test
+    fun frameAge() {
+        assertEquals(-1L, frameAgeMs(0L, 5000L))
+        assertEquals(1500L, frameAgeMs(3500L, 5000L))
+        assertEquals(0L, frameAgeMs(6000L, 5000L))
+    }
+
+    @Test
+    fun wizardCurrentSkipsDoneAndSkipped() {
+        assertEquals(0, wizardCurrent(listOf(false, false, false, false, false), emptySet()))
+        assertEquals(2, wizardCurrent(listOf(true, true, false, false, false), emptySet()))
+        assertEquals(3, wizardCurrent(listOf(true, true, false, false, false), setOf(2)))
+        assertEquals(WIZARD_STEPS, wizardCurrent(listOf(true, true, true, true, true), emptySet()))
+        assertEquals(WIZARD_STEPS, wizardCurrent(listOf(true, false, true, true, true), setOf(1)))
+    }
+
+    @Test
+    fun onboardingShowsOnlyOnceAndOnlyWhenSomethingMissing() {
+        assertTrue(onboardingAutoShow(false, true, true, true, false))
+        assertTrue(onboardingAutoShow(false, false, true, true, true))
+        assertFalse(onboardingAutoShow(true, false, false, false, false))
+        assertFalse(onboardingAutoShow(false, true, true, true, true))
+    }
+
+    @Test
+    fun watchAppStateComparesInstalledWithBundled() {
+        assertEquals(WatchAppState.NONE, watchAppState(0L, 13L))
+        assertEquals(WatchAppState.UP_TO_DATE, watchAppState(13L, 13L))
+        assertEquals(WatchAppState.UPDATE, watchAppState(12L, 13L))
+        assertEquals(WatchAppState.UP_TO_DATE, watchAppState(14L, 13L))
+        assertEquals(WatchAppState.UP_TO_DATE, watchAppState(12L, 0L))
+    }
 }

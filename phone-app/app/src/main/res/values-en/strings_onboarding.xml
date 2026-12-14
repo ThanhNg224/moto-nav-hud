@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="onb_title">MotoNav setup</string>
+    <string name="onb_entry">Setup guide</string>
+    <string name="onb_entry_sub">Permissions, watch app install, link check</string>
+    <string name="onb_progress">Step %1$d/%2$d</string>
+    <string name="onb_intro">Go through the steps in order. Tap Skip on any step you do not need yet.</string>
+    <string name="onb_state_done">Done</string>
+    <string name="onb_state_skipped">Skipped</string>
+    <string name="onb_skip">Skip this step</string>
+    <string name="onb_finish">Done</string>
+    <string name="onb_all_done">Setup is complete. You can reopen this guide from Settings.</string>
+
+    <string name="onb_s1_title">Nearby devices</string>
+    <string name="onb_s1_sub">Let MotoNav find and connect to your watch over Bluetooth.</string>
+    <string name="onb_s1_btn">Grant Nearby devices permission</string>
+    <string name="onb_s2_title">Read Google Maps notifications</string>
+    <string name="onb_s2_sub">Turn MotoNav on in Notification access so it can read directions from Google Maps.</string>
+    <string name="onb_s2_btn">Open notification access</string>
+    <string name="onb_s3_title">Battery optimization off</string>
+    <string name="onb_s3_sub">Keeps Android from stopping MotoNav while it runs in the background.</string>
+    <string name="onb_s3_btn">Allow background activity</string>
+    <string name="onb_s4_title">Install MotoNav on the watch</string>
+    <string name="onb_s4_sub">Import the key from a Mi Fitness log, then install the watch app over Bluetooth. Skip if the watch app is already installed (for example with Notify).</string>
+    <string name="onb_s4_done">Installed, code %1$d</string>
+    <string name="onb_s5_title">Link check</string>
+    <string name="onb_s5_sub">Run the Demo, then open MotoNav on the watch. When the arrow shows up the link works.</string>
+    <string name="onb_s5_btn_start">Run Demo</string>
+    <string name="onb_s5_btn_stop">Stop Demo</string>
+    <string name="onb_s5_waiting">Waiting for the watch. Open the MotoNav app on the watch.</string>
+    <string name="onb_s5_ok_v2">Watch connected (link v2).</string>
+    <string name="onb_s5_ok_v1">Watch connected (link v1: the watch app is an older version).</string>
+
+    <string name="stat_group">Link status</string>
+    <string name="stat_link">Link</string>
+    <string name="stat_link_idle">Not running</string>
+    <string name="stat_link_adv">Waiting for the watch</string>
+    <string name="stat_link_v1">Connected (v1)</string>
+    <string name="stat_link_v2">Connected (v2)</string>
+    <string name="stat_frame">Last packet sent</string>
+    <string name="stat_frame_none">None yet</string>
+    <string name="stat_frame_age">%1$d s ago</string>
+    <string name="stat_reconnects">Reconnects</string>
+    <string name="stat_last_disc">Last disconnect</string>
+    <string name="stat_mtu">MTU</string>
+    <string name="stat_watch_ver">Watch app</string>
+    <string name="stat_watch_ver_val">code %1$d</string>
+    <string name="stat_unknown">Unknown</string>
+    <string name="stat_none">None</string>
+    <string name="diag_export_title">Export diagnostic log</string>
+    <string name="diag_export_sub">Shares a file with keys, MAC addresses and street names removed</string>
+    <string name="diag_export_chooser">Share diagnostic log</string>
+    <string name="diag_export_failed">Could not create the log file.</string>
+    <string name="onb_s4_update">Update available: watch has code %1$d, new code %2$d.</string>
+    <string name="onb_s4_btn_update">Update the watch app</string>
+</resources>

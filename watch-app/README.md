@@ -12,7 +12,7 @@ Google Maps (navigation notification)
 - Phone side: [`../phone-app/README.md`](../phone-app/README.md)
 - Data contract between the two apps: [`../docs/protocol.md`](../docs/protocol.md) (protocol v1.5; written in Vietnamese)
 
-Version 0.4.5 (`versionCode` 11), package `dev.motonavhud.app`, app name "MotoNav".
+Version 0.5.0 (`versionCode` 12), package `dev.motonavhud.app`, app name "MotoNav".
 
 > **UI language.** The watch UI follows the system language: English if the watch is set to English, Vietnamese otherwise. Vietnamese on-screen strings are quoted below with an English gloss the first time they appear.
 
@@ -35,7 +35,7 @@ Version 0.4.5 (`versionCode` 11), package `dev.motonavhud.app`, app name "MotoNa
 
 ## Install
 
-There is no store listing. Build the `.rpk` (see [For developers](#for-developers); output goes to `out/dev.motonavhud.app.{debug,release}.0.4.5.rpk`) and put it on the watch. The step-by-step sideloading guide is [`../docs/guides/S1-cai-rpk-len-s5.md`](../docs/guides/S1-cai-rpk-len-s5.md). On the verified setup the `.rpk` was installed with the Notify for Xiaomi app (Device > Third party app); the app then shows up as "MotoNav" with its icon. The watch keeps working alongside Mi Fitness in the same setup, but installing an `.rpk` through Mi Fitness itself was not possible there; see the guide.
+The normal route is the MotoNav phone app: it bundles this `.rpk` and installs it over Bluetooth (see [`../docs/guides/S2-cai-truc-tiep-qua-bluetooth.md`](../docs/guides/S2-cai-truc-tiep-qua-bluetooth.md)). Manual route (fallback): there is no store listing. Build the `.rpk` (see [For developers](#for-developers); output goes to `out/dev.motonavhud.app.{debug,release}.0.5.0.rpk`) and put it on the watch. The step-by-step sideloading guide is [`../docs/guides/S1-cai-rpk-len-s5.md`](../docs/guides/S1-cai-rpk-len-s5.md). On the verified setup the `.rpk` was installed with the Notify for Xiaomi app (Device > Third party app); the app then shows up as "MotoNav" with its icon. The watch keeps working alongside Mi Fitness in the same setup, but installing an `.rpk` through Mi Fitness itself was not possible there; see the guide.
 
 Open the app on the watch, then start navigation on the phone. The watch scans for the phone automatically (by BLE service UUID), connects, and starts showing data.
 
@@ -109,7 +109,7 @@ npx aiot build   && cp dist/*.rpk out/   # debug
 npx aiot release && cp dist/*.rpk out/   # release (each command clears dist/)
 ```
 
-Output: `out/dev.motonavhud.app.{debug,release}.0.4.5.rpk`.
+Output: `out/dev.motonavhud.app.{debug,release}.0.5.0.rpk`.
 
 ### BLE details
 

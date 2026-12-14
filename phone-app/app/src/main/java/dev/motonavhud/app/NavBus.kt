@@ -92,6 +92,17 @@ object NavBus {
     /** Chi tiết kỹ thuật không dịch (tên exception, số lần retry, số phút auto-stop...). */
     @Volatile var bleDetail = ""
     @Volatile var listenerConnected = false
+
+    // Ảnh chụp link BLE cho thẻ Trạng thái và log chẩn đoán (chỉ đọc; BlePeripheralServer ghi).
+    /** "v2" khi đồng hồ đã HELLO, "" khi chưa biết (đồng hồ nối mà chưa HELLO là v1). */
+    @Volatile var linkProto = ""
+    @Volatile var linkMtu = 0
+    /** elapsedRealtime của lần notify gửi thành công gần nhất; 0 = chưa có. */
+    @Volatile var lastFrameAtMs = 0L
+    @Volatile var linkConnects = 0
+    /** Lý do/mã GATT của lần ngắt gần nhất, ví dụ `status=19 REMOTE_USER_TERMINATED` hoặc `drop:keepalive status=22 ...`. */
+    @Volatile var lastDisconnect = ""
+    @Volatile var linkStatsProvider: (() -> String)? = null
     /** Chuỗi chẩn đoán cho cảnh báo. UI chính dịch theo [warnCode]. Rỗng = không có. */
     @Volatile var warning = ""
     @Volatile var warnCode = WarnCode.NONE

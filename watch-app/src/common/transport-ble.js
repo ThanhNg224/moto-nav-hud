@@ -1,15 +1,20 @@
 // Kênh C: BLE central (watch scan/connect tới Android peripheral). Theo docs system.bluetooth.ble.
-// Giao diện chung: create(cb[, api]) -> { start(), stop() }
+// Giao diện chung: create(cb[, api[, memory]]) -> { start(), stop() }
 // cb = { onMessage(str) -> bool hợp lệ, onStatus(str), onLost(), onPhase?(phase, errCode) }  (phase: status.js PHASE)
+// memory: object sống lâu hơn transport (index.ux giữ ở mức module) để nhớ điện thoại cuối và nối thẳng không quét.
+// Link v2 (docs/protocol.md "BLE link v2"): DATA notify (khung + CRC32) + CTRL write (hello/ack/keepalive); phone cũ -> v1.
 var cfg = require('./config.js')
 var hud = require('./hud-logic.js')
 var L = require('./log.js')
 var P = require('./status.js')
+var F = require('./frame.js')
 
 var SERVICE = '6e4f0001-b5a3-f393-e0a9-e50e24dcca9e'
 var SKIP_WAIT_MS = 1200
 var VFAIL_TTL_MS = 60000   // biến thể quét đã fail được thử lại sau ngần này
 var NAV_CHAR = '6e4f0002-b5a3-f393-e0a9-e50e24dcca9e'
+var CTRL_CHAR = '6e4f0003-b5a3-f393-e0a9-e50e24dcca9e'
+var DATA_CHAR = '6e4f0004-b5a3-f393-e0a9-e50e24dcca9e'
 
 function norm(u) { return String(u || '').toLowerCase() }
 function same(u, full) {
@@ -65,8 +70,21 @@ function acceptResult(r) {
 
 function code(data, c) { return String(c != null ? c : (data && data.code != null ? data.code : '?')) }
 
-function create(cb, api) {
+// Backoff theo nguyên nhân: Bluetooth tắt chờ lâu hơn, lỗi API chờ vừa, mất link/không thấy máy nối lại nhanh
+function backoffFor(kind, errCode, n) {
+  var list = String(errCode) === P.BT_OFF_CODE ? cfg.BLE_BACKOFF_BT_OFF_MS
+    : (kind === 'error' ? cfg.BLE_BACKOFF_ERROR_MS : cfg.BLE_BACKOFF_MS)
+  return list[Math.min(n, list.length - 1)]
+}
+
+var PEER_KEY = 'peer'
+var pstore = null
+try { pstore = require('@system.storage') } catch (e) {}
+
+function create(cb, api, memory, store) {
+  var ps = store === undefined ? pstore : store   // test hook: 4th tham số thay system.storage
   var ble = api || require('@system.bluetooth.ble')
+  var mem = memory || {}
   var running = false
   var gen = 0 // đổi mỗi attempt; callback của attempt cũ bị bỏ
   var scanner = null
@@ -89,12 +107,31 @@ function create(cb, api) {
   var beginAt = 0
   var attempts = 0
   var phase = ''     // 'scan' khi đang quét (ticker chỉ cập nhật dòng quét)
+  var connType = null
+  var connId = ''
   var lastWhy = ''
   var matchInfo = ''   // địa chỉ/rssi/addressType của thiết bị ĐÃ KHỚP
   var stHist = []      // các giá trị onBLEConnectionStateChange theo thứ tự (tối đa 6)
   var stAt = 0         // ms từ connect() tới sự kiện cuối
   var ticker = null
   var matched = 0
+  // v2
+  var proto = ''         // 'v1' | 'v2' của link hiện tại
+  var direct = false     // attempt hiện tại nối thẳng tới điện thoại đã nhớ (không quét)
+  var directTried = false
+  var attemptDeadline = 0   // hạn tuyệt đối (ms) của attempt nối thẳng, 0 = không áp dụng
+  var loadTok = 0
+  var ctrlCh = null
+  var wq = []
+  var writing = false
+  var helloTimer = null
+  var kaTimer = null
+  var logTimer = null
+  var logOn = false      // đã HELLO_ACK: được gửi WATCH_LOG (tắt khi một lần ghi log thất bại, vd phone cũ)
+  var logSeq = 0
+  var kaFail = 0
+  var lostAt = 0
+  var ev = { up: 0, down: 0, kaMiss: 0, kaDead: 0, crc: 0, helloFallback: 0, direct: 0, directOk: 0 }
 
   function status(s) { try { cb.onStatus('C ' + s) } catch (e) {} }
   var pubPhase = ''
@@ -174,10 +211,11 @@ function create(cb, api) {
     }
   }
 
-  function releaseDevice() {
+  function releaseDevice(why) {
     var dev = device
     device = null
     if (dev) {
+      L.log('dev close', 'why=' + (why || '-'))
       try { dev.onBLECharacteristicChange = null; dev.onBLEConnectionStateChange = null } catch (e) {}
       try { dev.disconnect({}) } catch (e) {}
       try { dev.close() } catch (e) {}
@@ -187,16 +225,77 @@ function create(cb, api) {
   function clearWatchdog() { if (watchdog) { clearTimeout(watchdog); watchdog = null } }
 
   // Đóng attempt hiện tại: vô hiệu hóa generation TRƯỚC khi giải phóng tài nguyên
-  function closeAttempt() {
+  function closeAttempt(why) {
     gen++
     clearWatchdog()
+    if (helloTimer) { clearTimeout(helloTimer); helloTimer = null }
+    if (kaTimer) { clearTimeout(kaTimer); kaTimer = null }
+    if (logTimer) { clearTimeout(logTimer); logTimer = null }
+    logOn = false
+    ctrlCh = null
+    wq = []
+    writing = false
     releaseScanner()
-    releaseDevice()
+    releaseDevice(why)
+  }
+
+  function counters() {
+    return 'up=' + ev.up + ' down=' + ev.down + ' ka_miss=' + ev.kaMiss + ' ka_dead=' + ev.kaDead + ' crc=' + ev.crc +
+      ' hello_fb=' + ev.helloFallback + ' direct=' + ev.directOk + '/' + ev.direct
+  }
+
+  // Ghi CTRL tuần tự (một lệnh ghi mỗi lần); hàng đợi giới hạn, bỏ gói cũ nhất khi đầy
+  function write(bytes, onFail) {
+    if (!ctrlCh || !device) { if (onFail) onFail('nochar'); return }
+    if (wq.length >= 4) wq.shift()
+    wq.push({ b: bytes, f: onFail })
+    pumpWrite()
+  }
+  // WATCH_LOG ưu tiên thấp: chỉ lấy khi hàng đợi chính (ACK/keepalive/hello) trống; ring buffer là hàng đợi của nó
+  function nextLogItem() {
+    if (!logOn) return null
+    var text = L.take(F.WATCH_LOG_MAX)
+    if (text == null) return null
+    logSeq = (logSeq + 1) & 0xFF
+    return { b: F.watchLog(logSeq, text), f: function () { logOn = false }, log: true }
+  }
+  function pumpWrite() {
+    if (writing || !device || !ctrlCh) return
+    var my = gen
+    var item = wq.length ? wq.shift() : nextLogItem()
+    if (!item) return
+    var ch = {}
+    for (var k in ctrlCh) ch[k] = ctrlCh[k]
+    if (ch.serviceUuid == null) ch.serviceUuid = SERVICE
+    ch.characteristicValue = item.b.buffer
+    writing = true
+    var next = guard(my, function () { writing = false; pumpWrite() })
+    try {
+      device.writeCharacteristicValue({
+        characteristic: ch,
+        success: next,
+        fail: guard(my, function (data, c) {
+          L.count('tx.fail')
+          writing = false
+          if (item.f) item.f(code(data, c))
+          pumpWrite()
+        })
+      })
+    } catch (e) {
+      writing = false
+      if (item.f) item.f('ex')
+    }
+  }
+  function logLoop(my) {
+    logTimer = setTimeout(guard(my, function () { pumpWrite(); logLoop(my) }), cfg.WATCH_LOG_MS)
   }
 
   // kind: 'retry' (mặc định) | 'search' (chưa thấy máy) | 'error'; errCode 10001 luôn là BT_OFF
+  function ascii(x) { return hud.foldDiacritics(String(x)).replace(/\s+/g, '_').replace(/[^\x21-\x7e]/g, '?') }
   function scheduleRetry(why, kind, errCode) {
-    closeAttempt()
+    var aw = ascii(why)
+    L.log('close', 'why=' + aw, 'kind=' + (kind || 'retry'), 'code=' + (errCode == null ? '-' : errCode), 'gotFrame=' + (gotFrame ? 1 : 0), 'proto=' + (proto || '-'), 'run=' + (running ? 1 : 0))
+    closeAttempt(aw)
     // Mọi thất bại trước frame đầu tiên: đẩy địa chỉ xuống CUỐI skip (LRU: đầu mảng = thử lâu nhất)
     if (!gotFrame && curAddr) {
       var si = skip.indexOf(curAddr)
@@ -204,16 +303,26 @@ function create(cb, api) {
       skip.push(curAddr)
       if (skip.length > 4) skip.shift()
     }
-    if (gotFrame) { gotFrame = false; lostCb() }
+    if (gotFrame) {
+      gotFrame = false
+      ev.down++
+      lostAt = Date.now()
+      L.log('ev link_down', 'reason=' + aw, 'proto=' + proto, counters())
+      lostCb()
+    }
+    if (direct) L.log('direct failed', aw)
+    if (direct) directTried = true   // nối thẳng thất bại trước khi có tin: lần sau quét
+    direct = false
+    proto = ''
     if (!running) return
-    var list = cfg.BLE_BACKOFF_MS
-    var wait = list[Math.min(retry, list.length - 1)]
+    var wait = backoffFor(kind, errCode, retry)
     retry++
     lastWhy = why
     phase = ''
     setPhase(String(errCode) === P.BT_OFF_CODE ? P.PHASE.BT_OFF
       : (kind === 'search' ? P.PHASE.SEARCHING : (kind === 'error' ? P.PHASE.ERROR : P.PHASE.RETRYING)), errCode)
-    L.log('retry', why, 'backoff=' + wait + 'ms n=' + retry)
+    L.log('retry', aw, 'backoff=' + wait + 'ms n=' + retry)
+    L.persist(true)
     diag()
     status(why + ' thử lại ' + Math.round(wait / 1000) + 's')
     if (retryTimer) clearTimeout(retryTimer)
@@ -223,6 +332,7 @@ function create(cb, api) {
   function arm(my, ms, why, kind, errCode) {
     clearWatchdog()
     watchdog = setTimeout(guard(my, function () {
+      L.log('arm timeout', 'ms=' + ms, ascii(why))
       scheduleRetry(why, kind, errCode)
     }), ms)
   }
@@ -231,9 +341,17 @@ function create(cb, api) {
     retryTimer = null
     curAddr = ''
     if (!running) return
-    closeAttempt()
+    closeAttempt('begin')
     expireFails()
     var my = gen
+    if (cfg.BLE_DIRECT_CONNECT && mem.peer && !directTried && !cfg.BLE_PINNED_ADDRESS) {
+      // Nối thẳng tới điện thoại đã nhớ; curAddr để trống để thất bại không đẩy máy này vào skip của lần quét sau
+      direct = true
+      ev.direct++
+      L.log('direct connect', mem.peer.id)
+      connect(my, mem.peer.id, mem.peer.addressType, cfg.BLE_DIRECT_CONNECT_MS)
+      return
+    }
     try {
       var sc = ble.createScanner()
       scanner = sc
@@ -354,15 +472,18 @@ function create(cb, api) {
     }
   }
 
-  function connect(my, deviceId, addressType) {
+  function connect(my, deviceId, addressType, timeoutMs) {
     try {
       phase = ''
-      setPhase(P.PHASE.CONNECTING)
+      // Nối thẳng (chưa có tiến triển mới) giữ pha lỗi/nối lại đang hiển thị, không nhấp nháy
+      if (!direct || !sticky()) setPhase(P.PHASE.CONNECTING)
       status('thấy ' + String(deviceId).slice(-5) + '/' + String(addressType == null ? '?' : addressType).charAt(0))
       var dev = ble.createGattClientDevice(deviceId, addressType || 'UNKNOWN')
       device = dev
+      connId = String(deviceId)
       // Thiết lập chỉ bắt đầu khi sự kiện CONNECTED; callback của connect chỉ xác nhận đã gửi lệnh
       var connectAt = Date.now()
+      attemptDeadline = direct ? connectAt + (timeoutMs || cfg.BLE_CONNECT_TIMEOUT_MS) : 0
       var sawUp = false   // đã thấy state 1 hoặc 2 trong attempt này
       var setupDone = false
       stHist = []
@@ -379,14 +500,16 @@ function create(cb, api) {
           if (!setupDone) { setupDone = true; status('đã nối'); setup(my, dev) }
         } else if (state === 0) {
           // state 0 ban đầu/trung gian (chưa thấy 1/2, <3 s sau connect) bỏ qua, chờ tới timeout nối
-          if (!sawUp && stAt < 3000) return
+          if (!sawUp && stAt < 3000) { L.log('conn state 0 ignored', '@' + stAt + 'ms'); return }
+          L.log('peer_disconnect', 'state=0', 'hist=' + stHist.join(','), '@' + stAt + 'ms', 'setup=' + (setupDone ? 1 : 0))
           scheduleRetry('ngắt', 'retry')
         }
       })
-      arm(my, cfg.BLE_CONNECT_TIMEOUT_MS, 'nối quá lâu', 'error', 'timeout')
+      arm(my, timeoutMs || cfg.BLE_CONNECT_TIMEOUT_MS, 'nối quá lâu', 'error', 'timeout')
       L.log('connect', deviceId)
+      connType = addressType
       dev.connect({
-        success: guard(my, function () { status('đang nối') }),
+        success: guard(my, function () { L.log('connect ok'); status('đang nối') }),
         fail: guard(my, function (data, c) { scheduleRetry('conn ' + code(data, c), 'error', code(data, c)) })
       })
     } catch (e) {
@@ -394,13 +517,40 @@ function create(cb, api) {
     }
   }
 
+  // Tin hợp lệ (v1 NAV hoặc khung NAV v2): đưa lên trên, cập nhật pha/watchdog, ghi sự kiện link_up ở frame đầu
+  function deliver(my, bytes) {
+    var str = hud.utf8Decode(bytes)
+    if (str == null) { L.count('rx.utf8bad'); return }
+    var ok = false
+    try { ok = !!cb.onMessage(str) } catch (e) { status('rx ' + e) }
+    L.count(ok ? 'rx.ok' : 'rx.drop')
+    if (!ok) return
+    if (!gotFrame) {
+      gotFrame = true; retry = 0; skip = []; triedV = {}; directTried = false
+      ev.up++
+      if (direct) ev.directOk++
+      mem.peer = { id: connId, addressType: connType }
+      if (ps) { try { ps.set({ key: PEER_KEY, value: JSON.stringify(mem.peer) }) } catch (e) {} }
+      L.log('first frame', curAddr)
+      L.log('ev link_up', 'proto=' + proto, 'reconnect_ms=' + (lostAt ? Date.now() - lostAt : -1), 'direct=' + (direct ? 1 : 0), counters())
+      lostAt = 0
+      direct = false   // nối thẳng đã thành công: link rớt sau này vẫn được nối thẳng lại
+      status('nối')
+    }
+    setPhase(P.PHASE.CONNECTED_IDLE)
+    arm(my, cfg.BLE_FIRST_FRAME_MS, 'BLE im lặng', 'retry')
+  }
+
   function setup(my, dev) {
-    arm(my, cfg.BLE_CONNECT_TIMEOUT_MS, 'thiết lập quá lâu', 'error', 'timeout')
+    // Nối thẳng: hạn của attempt phải bao trùm cả thiết lập (getServices có thể mất ~5 s)
+    arm(my, Math.max(cfg.BLE_CONNECT_TIMEOUT_MS, attemptDeadline - Date.now()), 'thiết lập quá lâu', 'error', 'timeout')
     var discovered = false
+    var rs = F.createReassembler()
+    var ka = F.createKeepalive(cfg.BLE_KEEPALIVE_MISS)
     function discover() {
       if (discovered) return
       discovered = true
-      L.log('setup', 'getServices')
+      L.log('setup', 'getServices start')
       try {
         dev.getServices({
           success: guard(my, subscribe),
@@ -408,31 +558,31 @@ function create(cb, api) {
         })
       } catch (e) { scheduleRetry('svc ex ' + e, 'error') }
     }
-    function subscribe(services) {
-      var ch = null
-      for (var i = 0; services && i < services.length && !ch; i++) {
-        if (!same(services[i].serviceUuid, SERVICE)) continue
-        var cs = services[i].characteristics || []
-        for (var j = 0; j < cs.length; j++) if (same(cs[j].characteristicUuid, NAV_CHAR)) { ch = cs[j]; break }
+    function onData(value) {
+      var r = rs.push(value)
+      if (!r) return
+      if (r.ctrl) {
+        if (r.ctrl.type === F.T.HELLO_ACK) onHelloAck(r.ctrl)
+        else if (r.ctrl.type === F.T.KEEPALIVE_ACK) ka.ack(r.ctrl.seq)
+        return
       }
-      if (!ch) { scheduleRetry('thiếu char', 'error'); return }
-      L.log('setup', 'notify enable')
-      dev.onBLECharacteristicChange = guard(my, function (c) {
-        if (!c || !same(c.characteristicUuid, NAV_CHAR)) return
-        var str = hud.utf8Decode(c.characteristicValue)
-        if (str == null) { L.count('rx.utf8bad'); return }
-        var ok = false
-        try { ok = !!cb.onMessage(str) } catch (e) { status('rx ' + e) }
-        L.count(ok ? 'rx.ok' : 'rx.drop')
-        if (!ok) return
-        if (!gotFrame) { gotFrame = true; retry = 0; skip = []; triedV = {}; L.log('first frame', curAddr); status('nối') }
-        setPhase(P.PHASE.CONNECTED_IDLE)
-        arm(my, cfg.BLE_FIRST_FRAME_MS, 'BLE im lặng', 'retry')
-      })
+      if (r.error) {
+        if (r.error === 'crc') { ev.crc++; write(F.ack(r.frameId, 1)) }
+        L.log('ev frame_err', 'err=' + r.error, 'id=' + r.frameId, counters())
+        return
+      }
+      ka.alive()
+      write(F.ack(r.frame.frameId, 0))
+      if (r.frame.kind !== F.KIND.NAV) { L.count('rx.kind' + r.frame.kind); return }
+      deliver(my, r.frame.payload)
+    }
+    function enable(ch, onOk) {
       dev.setNotifyCharacteristicChanged({
         characteristic: ch,
         enable: true,
         success: guard(my, function () {
+          L.log('setup', 'cccd ok')
+          if (onOk) onOk()
           if (gotFrame) return
           setPhase(P.PHASE.AWAIT_FRAME)
           status('chờ tin')
@@ -441,8 +591,81 @@ function create(cb, api) {
         fail: guard(my, function (data, c) { scheduleRetry('notify ' + code(data, c), 'error', code(data, c)) })
       })
     }
-    // MTU: callback chỉ là xác nhận, không mang giá trị đàm phán. Dù thành công hay lỗi vẫn tiếp tục khám phá.
-    // Đã thử khám phá song song với MTU (0.4.1): không rút ngắn được ~4,1 s giữa nối và đăng ký, nên giữ tuần tự.
+    var navCh = null
+    var helloDone = false
+    function fallbackV1(why) {
+      if (proto !== 'v2' || helloDone) return
+      helloDone = true
+      if (helloTimer) { clearTimeout(helloTimer); helloTimer = null }
+      ev.helloFallback++
+      L.log('ev hello_fallback', 'why=' + why, counters())
+      if (!navCh) { scheduleRetry('hello ' + why, 'error'); return }
+      proto = 'v1'
+      ctrlCh = null
+      enable(navCh)
+    }
+    function onHelloAck(c) {
+      if (proto !== 'v2' || helloDone) return
+      helloDone = true   // đã thương lượng xong: hết đường lùi v1
+      if (helloTimer) { clearTimeout(helloTimer); helloTimer = null }
+      L.log('ev hello_ack', 'ver=' + c.version, 'mtu=' + c.mtu)
+      L.settle()
+      kaLoop()
+      if (cfg.WATCH_LOG) { logOn = true; pumpWrite(); logLoop(my) }
+    }
+    function kaLoop() {
+      kaTimer = setTimeout(guard(my, function () {
+        var r = ka.tick()
+        if (r.dead) {
+          ev.kaDead++
+          console.log('[ka] dead misses=' + r.misses)
+          scheduleRetry('keepalive', 'retry')
+          return
+        }
+        if (r.misses) { ev.kaMiss++; console.log('[ka] miss n=' + r.misses); L.log('ev ka_miss', 'n=' + r.misses, counters()) }
+        if (r.send % 4 === 1) console.log('[ka] tx seq=' + r.send)
+        write(F.keepalive(r.send), function (why) { kaFail++; console.log('[ka] fail seq=' + r.send + ' n=' + kaFail + ' why=' + why) })
+        kaLoop()
+      }), cfg.BLE_KEEPALIVE_MS)
+    }
+    function subscribe(services) {
+      L.log('setup', 'services ok', 'n=' + (services ? services.length : 0))
+      var data = null, ctrl = null
+      navCh = null
+      for (var i = 0; services && i < services.length; i++) {
+        if (!same(services[i].serviceUuid, SERVICE)) continue
+        var cs = services[i].characteristics || []
+        for (var j = 0; j < cs.length; j++) {
+          var u = cs[j].characteristicUuid
+          if (same(u, NAV_CHAR)) navCh = cs[j]
+          else if (same(u, DATA_CHAR)) data = cs[j]
+          else if (same(u, CTRL_CHAR)) ctrl = cs[j]
+        }
+      }
+      dev.onBLECharacteristicChange = guard(my, function (c) {
+        if (!c) return
+        if (same(c.characteristicUuid, DATA_CHAR)) { if (proto === 'v2') onData(c.characteristicValue); return }
+        if (same(c.characteristicUuid, NAV_CHAR) && proto === 'v1') deliver(my, c.characteristicValue)
+      })
+      if (data && ctrl && cfg.BLE_V2) {
+        proto = 'v2'
+        ctrlCh = ctrl
+        L.log('setup', 'notify enable v2')
+        enable(data, function () {
+          if (proto !== 'v2' || helloDone) return
+          helloTimer = setTimeout(guard(my, function () { fallbackV1('timeout') }), cfg.BLE_HELLO_TIMEOUT_MS)
+          write(F.hello(), function (c) { fallbackV1('write_' + c) })
+        })
+        return
+      }
+      if (!navCh) { scheduleRetry('thiếu char', 'error'); return }
+      proto = 'v1'
+      L.log('setup', 'notify enable')
+      enable(navCh)
+    }
+    // MTU: callback chỉ là xác nhận, không mang giá trị đàm phán (phone báo MTU thật trong HELLO_ACK).
+    // Chờ callback tối đa BLE_MTU_WAIT_MS rồi vẫn khám phá service; phone chỉ gửi gói lớn sau onMtuChanged.
+    setTimeout(guard(my, function () { if (!discovered) { L.log('setup', 'mtu wait timeout'); discover() } }), cfg.BLE_MTU_WAIT_MS)
     try {
       dev.setBLEMtuSize({
         mtu: cfg.BLE_MTU,
@@ -459,17 +682,40 @@ function create(cb, api) {
       retry = 0
       L.log('ble start')
       gotFrame = false
-      begin()
+      if (mem.peer || !ps) { begin(); return }
+      // Cold start: nạp điện thoại đã lưu để nối thẳng trước, rồi mới begin (lỗi/không có bản lưu => quét như cũ)
+      var tok = ++loadTok
+      var begun = false
+      var go = function () {
+        if (begun || tok !== loadTok || !running) return
+        begun = true
+        begin()
+      }
+      try {
+        ps.get({
+          key: PEER_KEY,
+          default: '',
+          success: function (v) {
+            try {
+              var o = typeof v === 'string' && v ? JSON.parse(v) : null
+              if (o && o.id && !mem.peer) { mem.peer = { id: String(o.id), addressType: o.addressType }; L.log('peer loaded', o.id) }
+            } catch (e) {}
+          },
+          complete: go
+        })
+      } catch (e) { go() }
     },
     stop: function () {
-      L.log('ble stop')
+      loadTok++
+      L.log('ble stop', 'running=' + (running ? 1 : 0), 'gotFrame=' + (gotFrame ? 1 : 0))
+      L.persist(true)
       running = false
       phase = ''
       stopTicker()
       if (retryTimer) { clearTimeout(retryTimer); retryTimer = null }
-      closeAttempt()
+      closeAttempt('stop')
     }
   }
 }
 
-module.exports = { create: create, advHasService: advHasService, acceptResult: acceptResult }
+module.exports = { create: create, advHasService: advHasService, acceptResult: acceptResult, backoffFor: backoffFor, CTRL_CHAR: CTRL_CHAR, DATA_CHAR: DATA_CHAR }

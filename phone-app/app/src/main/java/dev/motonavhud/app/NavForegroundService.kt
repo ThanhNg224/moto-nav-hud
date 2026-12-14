@@ -18,6 +18,7 @@ import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import androidx.core.app.ServiceCompat
+import dev.motonavhud.core.Backoff
 import dev.motonavhud.core.NavState
 import dev.motonavhud.core.PayloadBuilder
 import dev.motonavhud.core.Throttle
@@ -38,6 +39,7 @@ class NavForegroundService : Service() {
     private var created = false
     private var active = false // false ngay khi bắt đầu dừng: mọi retry/callback muộn phải thoát
     private var bleRetries = 0
+    private val bleBackoff = Backoff(baseMs = 1000, capMs = 30_000)
     private var retry: Runnable? = null
     private var lastLogAt = 0L
     private var lastLogKmi = ""
@@ -87,7 +89,7 @@ class NavForegroundService : Service() {
                 BluetoothAdapter.STATE_OFF -> {
                     NavLog.i("bt state=off")
                     cancelRetry()
-                    ble.stop()
+                    ble.stop("bt_off")
                     NavBus.setBle(BleState.BT_OFF, "Bluetooth đã tắt, chờ bật lại")
                     NavBus.changed()
                     syncNotification()
@@ -106,7 +108,8 @@ class NavForegroundService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        return START_NOT_STICKY
+        // Bị hệ thống kill khi đang chạy: xin khởi động lại (onCreate dựng lại BLE). Dừng tay/vuốt khỏi Recents vẫn dừng hẳn.
+        return START_STICKY
     }
 
     /** Bước đầu của mọi đường dừng: chặn retry/tick muộn; phần dọn còn lại nằm ở [onDestroy]. */
@@ -187,20 +190,14 @@ class NavForegroundService : Service() {
         handler.post(tick)
     }
 
-    /** Lỗi cuối cùng của phiên BLE: thử dựng lại tối đa [MAX_BLE_RETRIES] lần, quá thì dừng service (nhả wake lock). */
+    /**
+     * Lỗi cấp phiên BLE (đăng ký service / quảng bá): dựng lại với backoff có trần, không bao giờ tự dừng service.
+     * Notify kẹt / peer im lặng KHÔNG đi qua đây: BlePeripheralServer chỉ ngắt riêng peer đó.
+     */
     private fun onBleFailure(gen: Int, reason: String) {
         if (!active || gen != ble.currentGeneration) return // lỗi của phiên đã bị thay thế
-        if (++bleRetries > MAX_BLE_RETRIES) {
-            active = false
-            NavBus.autoStartGate.onBleExhausted(NavBus.mapsState.k != NavState.K_IDLE)
-            NavBus.logEvent("ble_failure retry=$bleRetries giveup=1 reason=${NavBus.tok(reason)}")
-            markStop("error")
-            NavBus.setBle(BleState.ERROR_STOPPED, "BLE lỗi, đã dừng: $reason", reason)
-            NavBus.changed()
-            stopSelf()
-            return
-        }
-        NavBus.logEvent("ble_failure retry=$bleRetries backoff_ms=${1000L * bleRetries} reason=${NavBus.tok(reason)}")
+        val backoffMs = bleBackoff.delayMs(++bleRetries)
+        NavBus.logEvent("ble_failure retry=$bleRetries backoff_ms=$backoffMs reason=${NavBus.tok(reason)}")
         NavBus.setBle(BleState.ERROR_RETRY, "BLE lỗi ($reason), thử lại lần $bleRetries", bleRetries.toString())
         NavBus.changed()
         syncNotification()
@@ -210,7 +207,7 @@ class NavForegroundService : Service() {
             if (active && gen == ble.currentGeneration && getSystemService(BluetoothManager::class.java)?.adapter?.isEnabled == true) startBle()
         }
         retry = r
-        handler.postDelayed(r, 1000L * bleRetries)
+        handler.postDelayed(r, backoffMs)
     }
 
     private fun cancelRetry() {
@@ -318,9 +315,10 @@ class NavForegroundService : Service() {
             }
         }
         if (ble.isAdvertising || subs > 0) bleRetries = 0
-        // Kiểm tra auto-stop độc lập với throttle.poll() trên mỗi nhịp.
+        ble.poll() // notify kẹt, peer v2 im lặng, link_stats định kỳ
+        // Kiểm tra auto-stop độc lập với throttle.poll() trên mỗi nhịp. Không bao giờ tự dừng khi còn đồng hồ subscribe.
         val autoStopMin = Prefs.autoStopMinutes(this)
-        if (autoStopMin > 0 && NavBus.currentState.k == NavState.K_IDLE && !NavBus.demo) {
+        if (autoStopMin > 0 && NavBus.currentState.k == NavState.K_IDLE && !NavBus.demo && subs == 0) {
             if (idleSince == 0L) idleSince = now
             val remainMs = autoStopMin * 60_000L - (now - idleSince)
             if (remainMs <= 0L) {
@@ -470,7 +468,6 @@ class NavForegroundService : Service() {
         private const val NOTIF_ID = 1
         private const val FAST_TICK_MS = 200L
         private const val IDLE_TICK_MS = 1000L
-        private const val MAX_BLE_RETRIES = 3
         private const val DEMO_STEP_MS = 4000L
         private const val VERIFY_ALIVE_MS = 3000L
         private const val PAYLOAD_HEARTBEAT_LOG_MS = 30_000L

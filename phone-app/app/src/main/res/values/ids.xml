@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <item name="install_status" type="id" />
+    <item name="install_primary" type="id" />
+    <item name="install_import" type="id" />
+    <item name="install_mifit" type="id" />
+    <item name="install_forget" type="id" />
+    <item name="install_uninstall" type="id" />
+</resources>

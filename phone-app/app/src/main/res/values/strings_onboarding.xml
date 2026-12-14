@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="onb_title">Thiết lập MotoNav</string>
+    <string name="onb_entry">Hướng dẫn thiết lập</string>
+    <string name="onb_entry_sub">Quyền, cài app đồng hồ, kiểm tra kết nối</string>
+    <string name="onb_progress">Bước %1$d/%2$d</string>
+    <string name="onb_intro">Làm lần lượt từng bước. Bước nào chưa cần thì chạm Bỏ qua.</string>
+    <string name="onb_state_done">Xong</string>
+    <string name="onb_state_skipped">Đã bỏ qua</string>
+    <string name="onb_skip">Bỏ qua bước này</string>
+    <string name="onb_finish">Xong</string>
+    <string name="onb_all_done">Đã thiết lập xong. Bạn có thể quay lại hướng dẫn này từ Cài đặt.</string>
+
+    <string name="onb_s1_title">Thiết bị lân cận</string>
+    <string name="onb_s1_sub">Cho phép MotoNav tìm và nối với đồng hồ qua Bluetooth.</string>
+    <string name="onb_s1_btn">Cấp quyền Thiết bị lân cận</string>
+    <string name="onb_s2_title">Đọc thông báo Google Maps</string>
+    <string name="onb_s2_sub">Bật MotoNav trong Quyền truy cập thông báo để đọc chỉ đường từ Google Maps.</string>
+    <string name="onb_s2_btn">Mở cài đặt đọc thông báo</string>
+    <string name="onb_s3_title">Không tối ưu pin</string>
+    <string name="onb_s3_sub">Để Android không tắt MotoNav khi chạy nền lâu.</string>
+    <string name="onb_s3_btn">Cho phép chạy nền</string>
+    <string name="onb_s4_title">Cài MotoNav lên đồng hồ</string>
+    <string name="onb_s4_sub">Nhập khóa từ log Mi Fitness rồi cài app đồng hồ qua Bluetooth. Đã có app trên đồng hồ (cài bằng Notify) thì bỏ qua.</string>
+    <string name="onb_s4_done">Đã cài, mã %1$d</string>
+    <string name="onb_s5_title">Kiểm tra kết nối</string>
+    <string name="onb_s5_sub">Chạy thử Demo, rồi mở MotoNav trên đồng hồ. Mũi tên hiện ra là đã nối.</string>
+    <string name="onb_s5_btn_start">Chạy thử Demo</string>
+    <string name="onb_s5_btn_stop">Dừng chạy thử</string>
+    <string name="onb_s5_waiting">Đang chờ đồng hồ nối. Mở app MotoNav trên đồng hồ.</string>
+    <string name="onb_s5_ok_v2">Đồng hồ đã nối (liên kết v2).</string>
+    <string name="onb_s5_ok_v1">Đồng hồ đã nối (liên kết v1: app đồng hồ là bản cũ).</string>
+
+    <string name="stat_group">Trạng thái liên kết</string>
+    <string name="stat_link">Liên kết</string>
+    <string name="stat_link_idle">Chưa chạy</string>
+    <string name="stat_link_adv">Đang chờ đồng hồ</string>
+    <string name="stat_link_v1">Đã nối (v1)</string>
+    <string name="stat_link_v2">Đã nối (v2)</string>
+    <string name="stat_frame">Gói gửi gần nhất</string>
+    <string name="stat_frame_none">Chưa có</string>
+    <string name="stat_frame_age">%1$d giây trước</string>
+    <string name="stat_reconnects">Số lần nối lại</string>
+    <string name="stat_last_disc">Lần ngắt gần nhất</string>
+    <string name="stat_mtu">MTU</string>
+    <string name="stat_watch_ver">App đồng hồ</string>
+    <string name="stat_watch_ver_val">mã %1$d</string>
+    <string name="stat_unknown">Chưa biết</string>
+    <string name="stat_none">Không có</string>
+    <string name="diag_export_title">Xuất log chẩn đoán</string>
+    <string name="diag_export_sub">Chia sẻ file đã lọc khóa, địa chỉ MAC và tên đường</string>
+    <string name="diag_export_chooser">Chia sẻ log chẩn đoán</string>
+    <string name="diag_export_failed">Không tạo được file log.</string>
+    <string name="onb_s4_update">Có bản mới: đồng hồ đang mã %1$d, bản mới mã %2$d.</string>
+    <string name="onb_s4_btn_update">Cập nhật app đồng hồ</string>
+</resources>

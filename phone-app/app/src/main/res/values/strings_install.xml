@@ -1,0 +1,68 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="inst_title">Cài app lên đồng hồ</string>
+    <string name="inst_entry">Cài MotoNav lên đồng hồ</string>
+    <string name="inst_entry_sub">Cài trực tiếp qua Bluetooth, không cần Notify</string>
+    <string name="inst_intro">MotoNav cài app đồng hồ qua Bluetooth bằng khóa ghép của chính bạn, lấy từ log Mi Fitness. Khóa chỉ lưu trên điện thoại này.</string>
+
+    <string name="inst_step1_title">1. Xuất log trong Mi Fitness</string>
+    <string name="inst_step1_sub">Mi Fitness → Hồ sơ → Giới thiệu ứng dụng → chạm nhanh vào logo (không phải dòng phiên bản) từ 10 lần → xác nhận. File …log.zip được lưu ở Download/wearablelog. Không hủy ghép hay đặt lại đồng hồ, vì như vậy khóa sẽ đổi.</string>
+    <string name="inst_step2_title">2. Nhập khóa từ file log</string>
+    <string name="inst_step2_none">Chưa có khóa. Chọn file log.zip mới nhất.</string>
+    <string name="inst_step2_saved">Đã lưu khóa cho đồng hồ %1$s</string>
+    <string name="inst_step2_cleanup">Sau khi nhập xong, hãy xóa thư mục Download/wearablelog: log có chứa khóa ghép.</string>
+    <string name="inst_step3_title">3. Tạm tắt các app đồng hồ khác</string>
+    <string name="inst_step3_sub">Các app đồng hồ khác cùng nói chuyện với đồng hồ, như Mi Fitness và Notify for Xiaomi, có thể làm rớt kết nối Bluetooth khi đang cài. Mở thông tin từng app → Buộc dừng, hoặc thu hồi quyền \'Thiết bị ở gần\' (Bluetooth) của chúng, hoặc tắt chúng trong lúc cài. Mở lại sau khi cài xong.</string>
+    <string name="inst_step4_title">4. Cài lên đồng hồ</string>
+    <string name="inst_step4_sub">Bản đi kèm: %1$s (mã %2$d). Giữ đồng hồ gần điện thoại và màn hình đồng hồ sáng.</string>
+    <string name="inst_step4_missing">Bản build này chưa có gói cài đồng hồ (chạy tools/sync-rpk.sh rồi build lại).</string>
+
+    <string name="inst_btn_import">Nhập khóa</string>
+    <string name="inst_btn_mifit">Buộc dừng Mi Fitness</string>
+    <string name="inst_btn_install">Cài lên đồng hồ</string>
+    <string name="inst_btn_cancel">Hủy</string>
+    <string name="inst_btn_forget">Quên khóa</string>
+    <string name="inst_btn_uninstall">Gỡ app khỏi đồng hồ</string>
+
+    <string name="inst_status_idle">Sẵn sàng</string>
+    <string name="inst_status_reading">Đang đọc file log…</string>
+    <string name="inst_status_connecting">Đang nối với đồng hồ…</string>
+    <string name="inst_status_handshake">Đang xác thực…</string>
+    <string name="inst_status_checking">Đang kiểm tra app trên đồng hồ…</string>
+    <string name="inst_status_sending">Đang gửi %1$d%%</string>
+    <string name="inst_status_verifying">Đã gửi xong, đang chờ đồng hồ cài…</string>
+    <string name="inst_status_uninstalling">Đang gỡ app…</string>
+
+    <string name="inst_ok_installed">Đã cài MotoNav (mã %1$d) lên đồng hồ. Có thể mở lại Mi Fitness.</string>
+    <string name="inst_ok_uptodate">Đồng hồ đã có bản mới nhất (mã %1$d).</string>
+    <string name="inst_ok_uninstalled">Đã gỡ MotoNav khỏi đồng hồ.</string>
+    <string name="inst_ok_not_installed">Đồng hồ chưa có MotoNav.</string>
+    <string name="inst_ok_versions">Đồng hồ=%1$d, bản đi kèm=%2$d</string>
+    <string name="inst_key_saved">Đã lưu khóa. Hãy xóa thư mục Download/wearablelog.</string>
+    <string name="inst_key_forgotten">Đã xóa khóa khỏi điện thoại.</string>
+    <string name="inst_key_none">Không tìm thấy khóa ghép trong file này. Hãy xuất log mới trong Mi Fitness và chọn file mới nhất.</string>
+    <string name="inst_key_read_failed">Không đọc được file. Hãy chọn đúng file …log.zip.</string>
+    <string name="inst_pick_device">Chọn đồng hồ của bạn</string>
+    <string name="inst_no_mifit">Không thấy Mi Fitness trên điện thoại.</string>
+    <string name="inst_confirm_uninstall">Gỡ MotoNav khỏi đồng hồ?</string>
+    <string name="inst_confirm_forget">Xóa khóa ghép đã lưu? Muốn cài lại sẽ phải nhập lại từ log.</string>
+
+    <string name="inst_err_bt_off">Bluetooth đang tắt. Hãy bật Bluetooth rồi thử lại.</string>
+    <string name="inst_err_permission">MotoNav cần quyền Thiết bị lân cận để nối với đồng hồ.</string>
+    <string name="inst_err_no_key">Chưa có khóa. Làm bước 1 và 2 trước.</string>
+    <string name="inst_err_not_paired">Đồng hồ không còn ghép với điện thoại này. Ghép lại bằng Mi Fitness, xuất log mới rồi nhập lại khóa.</string>
+    <string name="inst_err_connect">Không nối được đồng hồ. Có thể Mi Fitness đang giữ kết nối: tạm tắt Mi Fitness (Buộc dừng) rồi thử lại. Giữ đồng hồ gần điện thoại.</string>
+    <string name="inst_err_timeout">Đồng hồ không phản hồi. Tạm tắt Mi Fitness (Buộc dừng), bật sáng màn hình đồng hồ rồi thử lại.</string>
+    <string name="inst_err_protocol">Đồng hồ trả lời không như mong đợi (giao thức có thể đã đổi). Hãy gửi log cho nhà phát triển.</string>
+    <string name="inst_err_auth">Khóa sai hoặc đã cũ (đồng hồ đã được ghép lại). Xuất log mới trong Mi Fitness, nhập lại khóa, tạm tắt Mi Fitness rồi thử lại.</string>
+    <string name="inst_err_busy">Đồng hồ hết bộ nhớ hoặc đang bận. Giải phóng bộ nhớ rồi thử lại.</string>
+    <string name="inst_err_incompatible">Đồng hồ từ chối gói này (không tương thích hoặc sai phiên bản).</string>
+    <string name="inst_err_rejected">Đồng hồ từ chối cài đặt.</string>
+    <string name="inst_err_transfer">Mất kết nối khi đang gửi. Giữ đồng hồ gần, tắt Mi Fitness rồi thử lại.</string>
+    <string name="inst_err_verify">Đã gửi xong nhưng chưa xác nhận được phiên bản trên đồng hồ (có thể link bị rớt). Việc cài vẫn có thể đã hoàn tất: mở app MotoNav trên đồng hồ hoặc thử lại. Tạm tắt Mi Fitness và Notify for Xiaomi để tránh làm rớt link.</string>
+    <string name="inst_err_uninstall">Đồng hồ từ chối gỡ app.</string>
+    <string name="inst_err_bad_rpk">Gói cài đồng hồ trong MotoNav bị lỗi hoặc thiếu.</string>
+    <string name="inst_err_cancelled">Đã hủy.</string>
+    <string name="inst_entry_settings">Cài / cập nhật app đồng hồ</string>
+    <string name="inst_entry_versions">Trên đồng hồ: %1$s · bản đóng gói: %2$d</string>
+</resources>

@@ -127,3 +127,35 @@ data class QuickSlot(val kind: PlaceKind, val place: QuickPlace?)
 /** Luôn đúng 3 ô: Nhà, Cơ quan, rồi điểm khác đã lưu (nếu chưa có thì ô "Thêm"). */
 fun quickSlots(places: List<QuickPlace>) = listOf(PlaceKind.HOME, PlaceKind.WORK, PlaceKind.OTHER)
     .map { kind -> QuickSlot(kind, places.firstOrNull { it.kind == kind }) }
+
+/** Trạng thái link BLE cho thẻ Trạng thái: [proto] là "v1"/"v2" (rỗng = chưa biết). */
+enum class LinkState { IDLE, ADVERTISING, CONNECTED_V1, CONNECTED_V2 }
+
+fun linkState(running: Boolean, subs: Int, ble: BleState, proto: String): LinkState = when {
+    running && subs > 0 -> if (proto == "v2") LinkState.CONNECTED_V2 else LinkState.CONNECTED_V1
+    running && (ble == BleState.ADVERTISING || ble == BleState.ADVERTISING_SAVER) -> LinkState.ADVERTISING
+    else -> LinkState.IDLE
+}
+
+/** Tuổi khung cuối: -1 nếu chưa có khung nào. */
+fun frameAgeMs(lastFrameAtMs: Long, nowMs: Long): Long = if (lastFrameAtMs <= 0L) -1L else maxOf(0L, nowMs - lastFrameAtMs)
+
+/** Các bước của trình hướng dẫn: 0 Thiết bị lân cận, 1 đọc thông báo, 2 pin, 3 cài lên đồng hồ, 4 kiểm tra link. */
+const val WIZARD_STEPS = 5
+
+/** Bước hiện tại = bước đầu tiên chưa xong và chưa bỏ qua; [WIZARD_STEPS] nghĩa là hết. */
+fun wizardCurrent(done: List<Boolean>, skipped: Set<Int>): Int =
+    done.indices.firstOrNull { !done[it] && it !in skipped } ?: done.size
+
+/** Tự mở hướng dẫn một lần khi mới dùng: còn thiếu quyền bắt buộc, quyền pin hoặc khóa/app đồng hồ, và chưa từng hiện. */
+fun onboardingAutoShow(seen: Boolean, btOk: Boolean, listener: Boolean, battery: Boolean, watchApp: Boolean) =
+    !seen && !(btOk && listener && battery && watchApp)
+
+/** Trạng thái app đồng hồ so với bản đóng gói: NONE = chưa ghi nhận bản cài, UPDATE = bản trên đồng hồ cũ hơn bản đóng gói. */
+enum class WatchAppState { NONE, UP_TO_DATE, UPDATE }
+
+fun watchAppState(installed: Long, bundled: Long): WatchAppState = when {
+    installed <= 0L -> WatchAppState.NONE
+    bundled > 0L && installed < bundled -> WatchAppState.UPDATE
+    else -> WatchAppState.UP_TO_DATE
+}

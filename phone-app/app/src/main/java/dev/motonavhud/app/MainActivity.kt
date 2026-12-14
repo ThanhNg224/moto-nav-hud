@@ -4,6 +4,7 @@ import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
 import android.app.Activity
 import android.bluetooth.BluetoothManager
+import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Typeface
 import android.os.Bundle
@@ -85,6 +86,47 @@ class MainActivity : Activity() {
         root.addView(buildBody(dark), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         root.addView(buildDock())
         setContentView(root)
+        handleSoakIntent(intent)
+        maybeShowOnboarding()
+    }
+
+    /** Lần đầu mở app mà còn thiếu thứ gì thì hiện hướng dẫn thiết lập một lần (bỏ qua với móc soak của bản debug). */
+    private fun maybeShowOnboarding() {
+        if (intent?.hasExtra("soak") == true) return
+        val show = onboardingAutoShow(
+            Prefs.isOnboardingSeen(this), perms.missingBluetoothPermissions().isEmpty(), perms.listenerGranted(),
+            perms.batteryIgnored(), Prefs.watchAppVersion(this) > 0,
+        )
+        if (!show) return
+        Prefs.setOnboardingSeen(this)
+        startActivity(Intent(this, OnboardingActivity::class.java))
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleSoakIntent(intent)
+    }
+
+    /** Chỉ bản debug: tools/soak.sh điều khiển demo bằng `am start -n dev.motonavhud.app/.MainActivity --es soak demo_on|demo_off|stop`. */
+    private fun handleSoakIntent(i: Intent?) {
+        if (!BuildConfig.DEBUG) return
+        when (i?.getStringExtra("soak")) {
+            "demo_on" -> if (NavBus.canStartDemo()) {
+                if (!NavBus.serviceRunning) NavForegroundService.startByUser(this, "soak")
+                NavBus.demo = true
+                NavBus.onServiceWake?.invoke()
+                NavLog.i("soak demo_on")
+            }
+            "demo_off" -> {
+                NavBus.demo = false
+                NavBus.onServiceWake?.invoke()
+                NavLog.i("soak demo_off")
+            }
+            "stop" -> {
+                NavLog.i("soak stop")
+                NavForegroundService.stopByUser(this)
+            }
+        }
     }
 
     override fun onResume() {

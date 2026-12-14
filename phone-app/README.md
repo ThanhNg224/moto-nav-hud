@@ -12,7 +12,7 @@ Google Maps (navigation notification)
 - Watch side: [`../watch-app/README.md`](../watch-app/README.md)
 - Data contract between the two apps: [`../docs/protocol.md`](../docs/protocol.md) (protocol v1.5; written in Vietnamese)
 
-Versions: phone app **0.5.0** (`versionCode` 7), watch app 0.4.5 (`versionCode` 11).
+Versions: phone app **0.6.0** (`versionCode` 8), watch app 0.5.0 (`versionCode` 12).
 
 > **UI language.** Both apps follow the system language: English if the device is set to English, Vietnamese otherwise. Vietnamese on-screen strings are quoted below with an English gloss the first time they appear.
 
@@ -39,7 +39,7 @@ Versions: phone app **0.5.0** (`versionCode` 7), watch app 0.4.5 (`versionCode` 
 
 There is no Play Store release; build the APK yourself (see [For developers](#for-developers)) and install it with `adb install -r app/build/outputs/apk/debug/app-debug.apk`.
 
-On first launch the app shows a setup card ("Thiết lập lần đầu", First-time setup) with the permissions below.
+On first launch (when something is missing) the app opens the setup guide (Settings > *Hướng dẫn thiết lập*, Setup guide, reopens it): Nearby devices, notification access, battery optimisation, install MotoNav on the watch, link check with Demo. The home screen also shows a setup card with the permissions below.
 
 1. **Notification access** (required). Tap "Mở cài đặt đọc thông báo" (Open notification access settings) and switch MotoNav on. This lets the app read the Google Maps navigation notification, and only that.
    - **Android 13+, app installed outside the Play Store:** if the MotoNav entry is greyed out or says "Restricted setting", leave that screen and go to Settings > Apps > MotoNav > menu (three dots, top right) > **Allow restricted settings**. Then return and enable notification access. Android 15+ may ask for an extra confirmation.
@@ -53,6 +53,10 @@ On first launch the app shows a setup card ("Thiết lập lần đầu", First-
 1. Make sure the MotoNav watch app is open on the watch (it scans for the phone on its own).
 2. Tap "Bắt đầu" (Start), or just start navigation in Google Maps. With auto-start on, the HUD connects by itself. You can also use the Quick Settings tile (add the "MotoNav" tile to the quick settings panel) or the launcher shortcut.
 3. Pick a quick place on the home screen to open Google Maps navigation straight to it.
+
+**Installing the watch app.** The APK bundles the watch `.rpk`. Settings > *Cài MotoNav lên đồng hồ* imports your pairing key from a Mi Fitness log export and installs over Bluetooth Classic; see [`../docs/guides/S2-cai-truc-tiep-qua-bluetooth.md`](../docs/guides/S2-cai-truc-tiep-qua-bluetooth.md). The key stays on this phone (private preferences, excluded from backup). Notify for Xiaomi remains the fallback ([`../docs/guides/S1-cai-rpk-len-s5.md`](../docs/guides/S1-cai-rpk-len-s5.md)).
+
+**Link status and diagnostics.** Settings > *Trạng thái liên kết* (Link status) shows the BLE link (waiting / connected v1 or v2), age of the last packet sent, reconnects, last disconnect reason, MTU and the watch app version. *Xuất log chẩn đoán* shares a text file (events log + link counters + versions) through the Android share sheet; keys, MAC addresses (only the last 2 octets kept) and street names are removed.
 
 Settings ("Cài đặt") cover: auto-start, auto-stop timeout, open Maps when pressing Start, travel mode, quick places, permissions, the pairing code, and advanced items (demo, diagnostics, notification capture).
 
@@ -130,6 +134,8 @@ Needs JDK 17+ and the Android SDK (`local.properties` with `sdk.dir`, git-ignore
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 adb shell am start -n dev.motonavhud.app/.MainActivity
 ```
+
+To refresh the bundled watch package: `cd ../watch-app && npm run release`, then `../tools/sync-rpk.sh`, then rebuild.
 
 Builds are signed with the default debug keystore. `*.jks` is git-ignored.
 

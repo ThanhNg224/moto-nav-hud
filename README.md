@@ -4,8 +4,8 @@ Turn-by-turn navigation on your wrist for motorcycle riders. MotoNav reads the n
 
 | Component | Latest version | What it is |
 | --- | --- | --- |
-| [`phone-app/`](phone-app/README.md) | **0.5.0** (code 7) | Android app: reads Google Maps notifications and broadcasts them over BLE |
-| [`watch-app/`](watch-app/README.md) | **0.4.5** (code 11) | Xiaomi Watch S5 mini-app (`.rpk`): the HUD itself |
+| [`phone-app/`](phone-app/README.md) | **0.6.0** (code 8) | Android app: reads Google Maps notifications and broadcasts them over BLE |
+| [`watch-app/`](watch-app/README.md) | **0.5.0** (code 12) | Xiaomi Watch S5 mini-app (`.rpk`): the HUD itself |
 | [`docs/protocol.md`](docs/protocol.md) | **v1.5** | Phone → watch data contract (single source of truth) |
 
 ## How it works
@@ -40,7 +40,7 @@ No account, no cloud, no internet connection needed by MotoNav itself. Everythin
 
 - **Watch:** Xiaomi Watch S5 (tested on the 46 mm model, firmware 3.222.007).
 - **Phone:** Android 10 or newer (minSdk 29) with Bluetooth LE and Google Maps. Tested on an OPPO phone running Android 17.
-- A way to install an `.rpk` on the watch (see the [sideloading guide](docs/guides/S1-cai-rpk-len-s5.md)). MotoNav runs alongside Mi Fitness.
+- The watch app is installed from the MotoNav phone app over Bluetooth (needs your own pairing key from a Mi Fitness log, see [`docs/guides/S2-cai-truc-tiep-qua-bluetooth.md`](docs/guides/S2-cai-truc-tiep-qua-bluetooth.md)). Fallback: the Notify for Xiaomi route in the [sideloading guide](docs/guides/S1-cai-rpk-len-s5.md). MotoNav runs alongside Mi Fitness.
 
 > Both apps follow the system language: English if your phone/watch is set to English, Vietnamese otherwise. Vietnamese on-screen strings quoted in the docs come with an English gloss.
 
@@ -52,14 +52,11 @@ No account, no cloud, no internet connection needed by MotoNav itself. Everythin
    ./gradlew assembleDebug
    adb install -r app/build/outputs/apk/debug/app-debug.apk
    ```
-   Then grant *Notification access*, Bluetooth and notification permissions when asked.
-2. **Watch app** – build the `.rpk` and install it on the watch (see [`watch-app/README.md`](watch-app/README.md) and the [sideloading guide](docs/guides/S1-cai-rpk-len-s5.md)):
-   ```bash
-   cd watch-app
-   npm install
-   npx aiot release
-   ```
-3. Open the phone app, tap **Demo** to confirm the watch connects, then start navigation in Google Maps.
+   The first launch opens the setup guide: Nearby devices permission, notification access, battery optimisation, install on the watch, link check.
+2. **Watch app** – installed from the phone app: in the setup guide (or Settings > *Cài MotoNav lên đồng hồ*, Install MotoNav on the watch) import the key from a Mi Fitness log and tap install. The `.rpk` is bundled in the APK (`phone-app/app/src/main/assets/motonav-watch.rpk`). To rebuild it: `cd watch-app && npm ci && npm run release`, then `tools/sync-rpk.sh` and rebuild the phone app. Fallback without a key: install the `.rpk` with Notify for Xiaomi, see the [sideloading guide](docs/guides/S1-cai-rpk-len-s5.md).
+3. Open the phone app, tap **Demo** to confirm the watch connects (the setup guide's last step does the same), then start navigation in Google Maps.
+
+Support: Settings > *Xuất log chẩn đoán* (Export diagnostic log) shares a redacted log (no keys, MAC addresses masked, no street names).
 
 ## Repository layout
 
@@ -68,7 +65,8 @@ No account, no cloud, no internet connection needed by MotoNav itself. Everythin
 | [`phone-app/`](phone-app/README.md) | Android app (Kotlin, Gradle Kotlin DSL) |
 | [`watch-app/`](watch-app/README.md) | Watch mini-app (JavaScript / Vela UX, built with `aiot-toolkit`) |
 | [`docs/protocol.md`](docs/protocol.md) | Wire protocol between phone and watch |
-| [`docs/guides/`](docs/guides/S1-cai-rpk-len-s5.md) | Step-by-step guide: install the `.rpk` on the watch |
+| [`docs/guides/`](docs/guides/S2-cai-truc-tiep-qua-bluetooth.md) | Step-by-step guides: install from MotoNav (S2) or with Notify (S1, fallback) |
+| [`docs/HANDOFF.md`](docs/HANDOFF.md) | Current status and the on-device test checklist |
 | [`spikes/`](spikes) | Small early experiments that de-risked the technology |
 
 ## Status

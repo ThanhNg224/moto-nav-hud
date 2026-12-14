@@ -19,60 +19,64 @@ import android.bluetooth.le.BluetoothLeAdvertiser
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.ParcelUuid
 import android.os.SystemClock
 import androidx.core.content.ContextCompat
-import dev.motonavhud.core.PayloadBuilder
+import dev.motonavhud.core.Cooldown
+import dev.motonavhud.core.FrameCodec
+import dev.motonavhud.core.LinkScheduler
+import dev.motonavhud.core.LinkStats
 import dev.motonavhud.core.Transport
 import java.util.UUID
 
 /**
- * Phone = BLE peripheral (docs/protocol.md v1.3, kênh C). NAV chỉ Notify (không Read). Mỗi peer có MTU riêng,
- * chỉ nhận notify sau khi ghi CCCD hợp lệ; toàn server chỉ một notify đang bay, mỗi peer giữ duy nhất
- * "người dựng payload" mới nhất và payload được dựng LÚC GỬI THẬT (tuổi `a` luôn mới).
+ * Phone = BLE peripheral (docs/protocol.md, kênh C, link v1 + v2). NAV (v1) và DATA (v2) chỉ Notify, CTRL chỉ Write.
+ * Lịch gửi (một notify đang bay, latest wins, kẹt, keepalive) nằm trong [LinkScheduler]; lớp này chỉ nối GATT/quảng bá.
+ * Kẹt hoặc peer v2 im lặng chỉ ngắt riêng peer đó (cancelConnection) và quảng bá lại; không bao giờ dựng lại cả server.
  * Mọi trạng thái nằm dưới [lock]; callback của phiên server đã đóng (generation cũ) bị bỏ qua.
  */
 @SuppressLint("MissingPermission")
 class BlePeripheralServer(
     private val ctx: Context,
     private val onChange: () -> Unit,
-    /** Lỗi cuối cùng của một phiên (đăng ký service/quảng bá/notify treo): phiên đã được đóng, bên gọi quyết định thử lại hay dừng.
+    /** Lỗi cuối cùng của một phiên (đăng ký service/quảng bá): phiên đã được đóng, bên gọi quyết định thử lại.
      *  Int là [currentGeneration] sau khi đóng: bên gọi bỏ qua lỗi cũ nếu từ đó đã start/stop lại. */
     private val onFailure: (Int, String) -> Unit,
 ) : Transport {
 
-    private class Peer(val device: BluetoothDevice) {
-        var mtu = 23
-        var subscribed = false
-        val connectedAt = SystemClock.elapsedRealtime()
-        var subscribedAt = 0L
-        var firstNotified = false
-        var sentConfirmed = false
-        var pending: ((Int) -> ByteArray?)? = null
-        val limit get() = minOf(PayloadBuilder.MAX_BYTES, mtu - 3)
-    }
-
     private val lock = Any()
-    private val peers = LinkedHashMap<String, Peer>()
+    private val handler = Handler(Looper.getMainLooper())
+    private val sched = LinkScheduler()
+    private val stats = LinkStats()
+    private val devices = HashMap<String, BluetoothDevice>()
+    private val connectedAt = HashMap<String, Long>()
+    private val upAt = HashMap<String, Long>()
+    private val ctrlLogAt = HashMap<String, Long>()
+    private var watchLogWindowAt = 0L
+    private var watchLogInWindow = 0
+    private val firstNotified = HashSet<String>()
+    private var lastDownAt = 0L
+    private var lastStatsAt = 0L
     private var generation = 0
     private var running = false
     private var gatt: BluetoothGattServer? = null
-    private var characteristic: BluetoothGattCharacteristic? = null
+    private var navChar: BluetoothGattCharacteristic? = null
+    private var dataChar: BluetoothGattCharacteristic? = null
     private var advertiser: BluetoothLeAdvertiser? = null
     private var advCallback: AdvertiseCallback? = null
     private var advertising = false
-    private var advStartedAt = 0L
+    private var advPending: Runnable? = null
+    private val advCooldown = Cooldown(ADV_COOLDOWN_MS)
     private var includeName = true
-    private var lastBuild: ((Int) -> ByteArray?)? = null
-    private var inFlight: String? = null
-    private var inFlightSince = 0L
-    private var inFlightId = 0L // id tăng dần của lần gửi đang giữ slot
-    private var sendSeq = 0L
-    private var inFlightOrphaned = false // peer của lần gửi đang bay đã ngắt/hủy subscribe; slot vẫn giữ tới khi hết hạn
-    private var rr = 0
-    private val warnPeers = HashMap<String, Int>() // peer -> giới hạn byte không đủ cho lõi payload
+    private var lastWarn: Map<String, Int> = emptyMap()
 
-    val subscriberCount: Int get() = synchronized(lock) { peers.values.count { it.subscribed } }
+    init {
+        NavBus.linkStatsProvider = { synchronized(lock) { stats.summary() } }
+    }
+
+    val subscriberCount: Int get() = synchronized(lock) { sched.subscriberCount }
     val currentGeneration: Int get() = synchronized(lock) { generation }
     val isRunning: Boolean get() = synchronized(lock) { running }
     val isAdvertising: Boolean get() = synchronized(lock) { advertising }
@@ -82,12 +86,9 @@ class BlePeripheralServer(
         NavBus.bleStatus = text
     }
 
-    /** Bỏ mọi khung đang xếp hàng và snapshot subscribe đã lưu (đổi nguồn demo/live). Khung đang bay không thu hồi được. */
+    /** Bỏ mọi khung đang xếp hàng và snapshot subscribe đã lưu (đổi nguồn demo/live). Gói đang bay không thu hồi được. */
     fun invalidatePending() {
-        synchronized(lock) {
-            lastBuild = null
-            for (peer in peers.values) peer.pending = null
-        }
+        synchronized(lock) { sched.invalidate() }
     }
 
     private fun markNotifyError(detail: String) {
@@ -115,9 +116,17 @@ class BlePeripheralServer(
     }
 
     private fun updateWarning() {
-        NavBus.warning = if (warnPeers.isEmpty()) "" else
-            "Payload không vừa MTU của đồng hồ (cho phép ${warnPeers.values.min()} byte): không gửi. Tăng MTU phía đồng hồ."
-        NavBus.warnCode = if (warnPeers.isEmpty()) WarnCode.NONE else WarnCode.MTU_TOO_SMALL
+        val w = sched.warnings
+        if (w == lastWarn) return
+        lastWarn = HashMap(w)
+        NavBus.warning = if (w.isEmpty()) "" else
+            "Payload không vừa MTU của đồng hồ (cho phép ${w.values.min()} byte): không gửi. Tăng MTU phía đồng hồ."
+        NavBus.warnCode = if (w.isEmpty()) WarnCode.NONE else WarnCode.MTU_TOO_SMALL
+    }
+
+    private fun updateCount() {
+        NavBus.subscribers = sched.subscriberCount
+        if (NavBus.subscribers == 0) NavBus.deliveryError = false // peer bị ảnh hưởng đã hết
     }
 
     /** Trả null nếu chạy được, ngược lại là lý do (tiếng Việt). Gọi lại sau stop() để dựng lại server. */
@@ -136,15 +145,24 @@ class BlePeripheralServer(
             val gen = ++generation
             val server = manager.openGattServer(ctx, GattCb(gen)) ?: return "không mở được GATT server"
 
-            // Chỉ Notify, không Read: người lạ không đọc được snapshot.
-            val ch = BluetoothGattCharacteristic(NAV_UUID, BluetoothGattCharacteristic.PROPERTY_NOTIFY, 0)
-            ch.addDescriptor(
-                BluetoothGattDescriptor(CCCD_UUID, BluetoothGattDescriptor.PERMISSION_READ or BluetoothGattDescriptor.PERMISSION_WRITE),
+            // Không characteristic nào đọc được: người lạ không đọc được snapshot.
+            fun notifyChar(uuid: UUID) = BluetoothGattCharacteristic(uuid, BluetoothGattCharacteristic.PROPERTY_NOTIFY, 0).apply {
+                addDescriptor(BluetoothGattDescriptor(CCCD_UUID, BluetoothGattDescriptor.PERMISSION_READ or BluetoothGattDescriptor.PERMISSION_WRITE))
+            }
+            val nav = notifyChar(NAV_UUID)
+            val data = notifyChar(DATA_UUID)
+            val ctrl = BluetoothGattCharacteristic(
+                CTRL_UUID,
+                BluetoothGattCharacteristic.PROPERTY_WRITE or BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE,
+                BluetoothGattCharacteristic.PERMISSION_WRITE,
             )
             val service = BluetoothGattService(SERVICE_UUID, BluetoothGattService.SERVICE_TYPE_PRIMARY)
-            service.addCharacteristic(ch)
+            service.addCharacteristic(nav)
+            service.addCharacteristic(ctrl)
+            service.addCharacteristic(data)
             gatt = server
-            characteristic = ch
+            navChar = nav
+            dataChar = data
             advertiser = adv
             includeName = true
             running = true
@@ -161,18 +179,22 @@ class BlePeripheralServer(
         }
     }
 
-    fun stop() {
-        synchronized(lock) { stopLocked() }
+    fun stop(reason: String = "svc_stop") {
+        synchronized(lock) {
+            upAt.keys.toList().forEach { linkDown(it, reason) }   // log giải thích việc rớt link khi dừng
+            stopLocked()
+        }
         NavBus.subscribers = 0
         onChange()
     }
 
     private fun stopAdvertisingLocked(reason: String = "stop") {
         if (advertising || advCallback != null) NavBus.logEvent("adv_stop reason=$reason")
+        advPending?.let { handler.removeCallbacks(it) }
+        advPending = null
         runCatching { advCallback?.let { advertiser?.stopAdvertising(it) } }
         advCallback = null
         advertising = false
-        advStartedAt = 0L
     }
 
     private fun stopLocked() {
@@ -183,12 +205,16 @@ class BlePeripheralServer(
         runCatching { gatt?.close() }
         advertiser = null
         gatt = null
-        characteristic = null
-        peers.clear()
-        warnPeers.clear()
+        navChar = null
+        dataChar = null
+        sched.reset()
+        NavBus.linkProto = ""
+        NavBus.linkMtu = 0
+        devices.clear()
+        connectedAt.clear()
+        upAt.clear()
+        firstNotified.clear()
         updateWarning()
-        inFlight = null
-        lastBuild = null
     }
 
     override fun send(payload: ByteArray) = send { limit -> if (payload.size <= limit) payload else null }
@@ -196,95 +222,144 @@ class BlePeripheralServer(
     override fun send(build: (mtuLimit: Int) -> ByteArray?) {
         synchronized(lock) {
             if (!running) return
-            lastBuild = build
-            for (peer in peers.values) if (peer.subscribed) peer.pending = build
-            val slotAddr = inFlight
-            if (slotAddr != null && SystemClock.elapsedRealtime() - inFlightSince > IN_FLIGHT_TIMEOUT_MS) {
-                val ms = SystemClock.elapsedRealtime() - inFlightSince
-                val gone = peers[slotAddr]?.subscribed != true
-                if (inFlightOrphaned || gone) {
-                    // Peer đã đi (hoặc đã đi rồi quay lại): chỉ nhả slot (không dựng lại GATT, không ble_failure). Không bao giờ có 2 notify cùng bay.
-                    NavBus.logEvent("notify_inflight_expired addr=${NavLog.addr(slotAddr)} id=$inFlightId ms=$ms peer_gone=$gone orphaned=$inFlightOrphaned")
-                    inFlight = null
-                } else {
-                    NavBus.logEvent("notify_inflight_timeout ms=$ms addr=${NavLog.addr(slotAddr)} id=$inFlightId")
-                    // Peer còn nối mà notify treo: không nhả slot khi chưa có xác nhận, đóng phiên và dựng lại.
-                    fail(generation, "notify bị treo, dựng lại GATT")
-                    return
-                }
-            }
+            sched.offer(build)
             pump()
         }
     }
 
-    /** Gửi cho peer kế tiếp có hàng chờ nếu slot toàn server đang rảnh. Gọi dưới [lock]. */
-    private fun pump() {
-        if (inFlight != null) return
-        val list = peers.values.toList()
-        if (list.isEmpty()) return
-        for (n in list.indices) {
-            val peer = list[(rr + n) % list.size]
-            val build = peer.pending ?: continue
-            peer.pending = null
-            if (!peer.subscribed) continue
-            val bytes = build(peer.limit)
-            if (bytes != null && bytes.isEmpty()) continue // khung của nguồn đã đổi (demo/live): bỏ, không cảnh báo MTU
-            if (bytes == null) {
-                warnPeers[peer.device.address] = peer.limit
-                updateWarning()
-                continue
-            }
-            if (warnPeers.remove(peer.device.address) != null) updateWarning()
-            if (notify(peer, bytes)) {
-                inFlight = peer.device.address
-                inFlightId = ++sendSeq
-                inFlightOrphaned = false
-                inFlightSince = SystemClock.elapsedRealtime()
-                if (!peer.firstNotified) {
-                    peer.firstNotified = true
-                    val addr = NavLog.addr(peer.device.address)
-                    val sub = if (peer.subscribedAt > 0L) peer.subscribedAt else inFlightSince
-                    NavBus.logEvent("first_notify_sent addr=$addr since_connect_ms=${inFlightSince - peer.connectedAt}")
-                    NavBus.logEvent(
-                        "connect_summary addr=$addr connect_to_subscribe_ms=${sub - peer.connectedAt} " +
-                            "subscribe_to_first_notify_ms=${inFlightSince - sub} svc_to_connect_ms=${peer.connectedAt - NavBus.serviceStartedAt}",
-                    )
+    /** Gọi định kỳ (nhịp service): phát hiện notify kẹt và peer v2 im lặng; ghi `link_stats` mỗi phút. */
+    fun poll() {
+        var changed = false
+        synchronized(lock) {
+            if (!running) return
+            val now = SystemClock.elapsedRealtime()
+            for (a in sched.poll(now)) {
+                changed = true
+                when (a) {
+                    is LinkScheduler.Action.Released ->
+                        NavBus.logEvent("notify_inflight_expired addr=${NavLog.addr(a.peer)} ms=${a.ms} peer_gone=true")
+                    is LinkScheduler.Action.Stall -> {
+                        stats.stalls++
+                        NavBus.logEvent("notify_inflight_timeout addr=${NavLog.addr(a.peer)} ms=${a.ms} stalls=${a.stalls}")
+                    }
+                    is LinkScheduler.Action.Drop -> dropPeer(a.peer, a.reason, a.ms)
                 }
-                rr = (rr + n + 1) % list.size
-                return
+            }
+            if (now - lastStatsAt >= STATS_INTERVAL_MS) {
+                lastStatsAt = now
+                val (gap, silent) = sched.takeCtrlGaps(now)
+                NavBus.logEvent("${stats.summary()} ctrl_gap_max_ms=$gap ctrl_silent_ms=$silent")
+            }
+            if (changed) {
+                updateCount()
+                pump()
             }
         }
+        if (changed) onChange()
     }
 
-    private fun notify(peer: Peer, payload: ByteArray): Boolean {
+    /** Ngắt riêng một peer (kẹt/im lặng): cancelConnection + quảng bá lại. Gọi dưới [lock]; peer đã gỡ khỏi lịch. */
+    private fun dropPeer(id: String, reason: String, ms: Long) {
+        if (reason == "keepalive") {
+            stats.keepaliveDrops++
+            NavBus.logEvent("keepalive_miss addr=${NavLog.addr(id)} silent_ms=$ms")
+        } else if (reason == "no_subscribe") {
+            NavBus.logEvent("peer_drop addr=${NavLog.addr(id)} reason=no_subscribe ms=$ms")
+        } else {
+            stats.stallDrops++
+        }
+        linkDown(id, reason)
+        NavBus.lastDisconnect = "drop:$reason"
+        val dev = devices.remove(id)
+        connectedAt.remove(id)
+        firstNotified.remove(id)
+        runCatching { dev?.let { gatt?.cancelConnection(it) } }
+        restartAdvertising(generation, "peer_$reason")
+    }
+
+    private fun linkUp(id: String, proto: String) {
+        if (upAt.containsKey(id)) return
+        val now = SystemClock.elapsedRealtime()
+        upAt[id] = now
+        stats.linkUps++
+        NavBus.linkProto = "v2"
+        val reconnect = if (lastDownAt > 0L) now - lastDownAt else -1L
+        if (reconnect >= 0) stats.reconnect(reconnect)
+        lastDownAt = 0L
+        NavBus.logEvent("link_up addr=${NavLog.addr(id)} proto=$proto reconnect_ms=$reconnect")
+    }
+
+    private fun linkDown(id: String, reason: String) {
+        NavBus.linkProto = ""
+        ctrlLogAt.remove(id)
+        val up = upAt.remove(id) ?: return
+        val now = SystemClock.elapsedRealtime()
+        lastDownAt = now
+        NavBus.logEvent("link_down addr=${NavLog.addr(id)} reason=$reason up_ms=${now - up}")
+    }
+
+    /** Gửi gói kế tiếp nếu slot toàn server đang rảnh. Gọi dưới [lock]. */
+    private fun pump() {
+        while (true) {
+            val out = sched.next(SystemClock.elapsedRealtime()) ?: break
+            val dev = devices[out.peer]
+            val ch = if (out.channel == LinkScheduler.Channel.DATA) dataChar else navChar
+            if (dev != null && ch != null && notify(dev, ch, out.bytes)) {
+                if (firstNotified.add(out.peer)) {
+                    val since = connectedAt[out.peer]?.let { SystemClock.elapsedRealtime() - it } ?: -1L
+                    NavBus.logEvent("first_notify_sent addr=${NavLog.addr(out.peer)} since_connect_ms=$since")
+                }
+                break
+            }
+            stats.rejected++
+            sched.rejected(out.peer)
+        }
+        updateWarning()
+    }
+
+    private fun notify(device: BluetoothDevice, ch: BluetoothGattCharacteristic, payload: ByteArray): Boolean {
         val g = gatt ?: return false
-        val ch = characteristic ?: return false
         return try {
             val ok = if (Build.VERSION.SDK_INT >= 33) {
-                g.notifyCharacteristicChanged(peer.device, ch, false, payload) == BluetoothStatusCodes.SUCCESS
+                g.notifyCharacteristicChanged(device, ch, false, payload) == BluetoothStatusCodes.SUCCESS
             } else {
                 @Suppress("DEPRECATION")
                 ch.value = payload
                 @Suppress("DEPRECATION")
-                g.notifyCharacteristicChanged(peer.device, ch, false)
+                g.notifyCharacteristicChanged(device, ch, false)
             }
             if (!ok) {
-                NavBus.logEvent("notify_rejected addr=${NavLog.addr(peer.device.address)}")
+                NavBus.logEvent("notify_rejected addr=${NavLog.addr(device.address)}")
                 markNotifyError("rejected")
             }
             ok
         } catch (e: Exception) {
-            NavBus.logEvent("notify_rejected addr=${NavLog.addr(peer.device.address)} err=${e.javaClass.simpleName}")
+            NavBus.logEvent("notify_rejected addr=${NavLog.addr(device.address)} err=${e.javaClass.simpleName}")
             markNotifyError(e.javaClass.simpleName)
             false
         }
     }
 
-    // Luôn quảng bá nhanh (LOW_LATENCY/HIGH) khi service chạy: đồng hồ mở muộn vẫn thấy ngay.
-    // Đánh đổi: tốn pin radio hơn khi chờ; service vẫn tự dừng sau số phút rảnh đã đặt.
+    // Luôn quảng bá nhanh (LOW_LATENCY/HIGH) khi chưa có đồng hồ subscribe: đồng hồ mở muộn vẫn thấy ngay.
+    // Hai lần bắt đầu cách nhau tối thiểu ADV_COOLDOWN_MS (lần sau được hẹn lại, không bị bỏ).
     private fun startAdvertising(gen: Int) {
         val adv = advertiser ?: return
-        if (advertising || advCallback != null || gen != generation) return // đã quảng bá hoặc đang chờ kết quả
+        if (advertising || advCallback != null || advPending != null || gen != generation) return
+        val now = SystemClock.elapsedRealtime()
+        val wait = advCooldown.waitMs(now)
+        if (wait > 0) {
+            val r = Runnable {
+                synchronized(lock) {
+                    advPending = null
+                    if (running && gen == generation && sched.subscriberCount == 0) startAdvertising(gen)
+                }
+                onChange()
+            }
+            advPending = r
+            handler.postDelayed(r, wait)
+            return
+        }
+        advCooldown.mark(now)
         val settings = AdvertiseSettings.Builder()
             .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
             .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
@@ -305,9 +380,10 @@ class BlePeripheralServer(
         }
     }
 
-    private fun restartAdvertising(gen: Int) {
+    private fun restartAdvertising(gen: Int, reason: String = "restart") {
         if (!running || gen != generation) return
-        stopAdvertisingLocked("restart")
+        if (sched.subscriberCount > 0) return
+        stopAdvertisingLocked(reason)
         startAdvertising(gen)
     }
 
@@ -316,7 +392,6 @@ class BlePeripheralServer(
             synchronized(lock) {
                 if (gen != generation || this !== advCallback) return
                 advertising = true
-                advStartedAt = SystemClock.elapsedRealtime()
                 NavBus.logEvent("adv_started mode=fast")
                 setState(gen, BleState.ADVERTISING, "đang tìm đồng hồ" + if (includeName) "" else " (không kèm tên)")
             }
@@ -329,13 +404,13 @@ class BlePeripheralServer(
                 NavBus.logEvent("adv_failed code=$errorCode")
                 if (errorCode == ADVERTISE_FAILED_ALREADY_STARTED) {
                     advertising = true
-                    advStartedAt = SystemClock.elapsedRealtime()
                     return
                 }
                 advertising = false
                 if (errorCode == ADVERTISE_FAILED_DATA_TOO_LARGE && includeName) {
                     includeName = false // tên Bluetooth quá dài: thử lại không kèm tên
                     advCallback = null
+                    advCooldown.reset() // thử lại ngay, không tính cooldown
                     startAdvertising(gen)
                     return
                 }
@@ -361,13 +436,6 @@ class BlePeripheralServer(
             }
         }
 
-        private fun updateCount() {
-            if (gen == generation) {
-                NavBus.subscribers = peers.values.count { it.subscribed }
-                if (NavBus.subscribers == 0) NavBus.deliveryError = false // peer bị ảnh hưởng đã hết
-            }
-        }
-
         override fun onServiceAdded(status: Int, service: BluetoothGattService) {
             synchronized(lock) {
                 if (gen != generation || !running) return
@@ -380,20 +448,31 @@ class BlePeripheralServer(
         override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
             synchronized(lock) {
                 if (gen != generation || !running) return
-                val addr = NavLog.addr(device.address)
+                val id = device.address
+                val addr = NavLog.addr(id)
+                val cause = LinkStats.gattStatusName(status)
+                val now = SystemClock.elapsedRealtime()
                 if (newState == BluetoothProfile.STATE_CONNECTED) {
-                    NavBus.logEvent("peer_connect addr=$addr status=$status newState=$newState")
-                    peers[device.address] = Peer(device)
-                    // Chỉ giữ quảng bá nếu chưa có đồng hồ nào subscribe
-                    if (peers.values.none { it.subscribed }) startAdvertising(gen)
+                    stats.connects++
+                    NavBus.linkConnects = stats.connects
+                    NavBus.logEvent("peer_connect addr=$addr status=$status cause=$cause newState=$newState")
+                    devices[id] = device
+                    connectedAt[id] = now
+                    sched.connect(id, now)
+                    if (sched.subscriberCount == 0) startAdvertising(gen)
                 } else {
-                    val connectedMs = peers[device.address]?.let { SystemClock.elapsedRealtime() - it.connectedAt } ?: -1L
-                    NavBus.logEvent("peer_disconnect addr=$addr status=$status newState=$newState connected_ms=$connectedMs")
-                    if (inFlight == device.address) inFlightOrphaned = true
-                    peers.remove(device.address)
-                    warnPeers.remove(device.address)
-                    updateWarning()
-                    if (peers.values.none { it.subscribed }) restartAdvertising(gen)
+                    stats.disconnect(status)
+                    val detail = "status=$status $cause"
+                    NavBus.lastDisconnect = if (devices.containsKey(id)) detail else "${NavBus.lastDisconnect} $detail".trim()
+                    val connectedMs = connectedAt.remove(id)?.let { now - it } ?: -1L
+                    NavBus.logEvent("peer_disconnect addr=$addr status=$status cause=$cause newState=$newState connected_ms=$connectedMs")
+                    linkDown(id, "disconnect_$status")
+                    val known = devices.remove(id) != null
+                    firstNotified.remove(id)
+                    sched.disconnect(id)
+                    if (devices.isEmpty()) NavBus.linkMtu = 0
+                    // Peer đã bị loại (kẹt/im lặng) thì quảng bá đã được bật lại lúc loại: không khởi động lại lần nữa.
+                    if (known) restartAdvertising(gen, "peer_disconnect") else if (sched.subscriberCount == 0) startAdvertising(gen)
                     pump()
                 }
                 updateCount()
@@ -403,15 +482,28 @@ class BlePeripheralServer(
 
         override fun onMtuChanged(device: BluetoothDevice, mtu: Int) {
             synchronized(lock) {
-                if (gen == generation) peers[device.address]?.mtu = mtu
+                if (gen == generation) {
+                    sched.mtu(device.address, mtu)
+                    NavBus.linkMtu = mtu
+                }
                 NavBus.logEvent("mtu_changed addr=${NavLog.addr(device.address)} mtu=$mtu")
             }
         }
 
+        private fun channelOf(descriptor: BluetoothGattDescriptor): LinkScheduler.Channel? = when (descriptor.characteristic?.uuid) {
+            NAV_UUID -> LinkScheduler.Channel.NAV_V1
+            DATA_UUID -> LinkScheduler.Channel.DATA
+            else -> null
+        }
+
         override fun onDescriptorReadRequest(device: BluetoothDevice, requestId: Int, offset: Int, descriptor: BluetoothGattDescriptor) {
-            if (descriptor.uuid != CCCD_UUID) { respond(device, requestId, BluetoothGatt.GATT_REQUEST_NOT_SUPPORTED, offset, null); return }
+            val channel = channelOf(descriptor)
+            if (descriptor.uuid != CCCD_UUID || channel == null) { respond(device, requestId, BluetoothGatt.GATT_REQUEST_NOT_SUPPORTED, offset, null); return }
             if (offset != 0) { respond(device, requestId, BluetoothGatt.GATT_INVALID_OFFSET, offset, null); return }
-            val on = synchronized(lock) { peers[device.address]?.subscribed == true }
+            val on = synchronized(lock) {
+                val p = sched.peers[device.address]
+                if (channel == LinkScheduler.Channel.NAV_V1) p?.v1Subscribed == true else p?.dataSubscribed == true
+            }
             respond(
                 device, requestId, BluetoothGatt.GATT_SUCCESS, 0,
                 if (on) BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE else BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE,
@@ -422,54 +514,103 @@ class BlePeripheralServer(
             device: BluetoothDevice, requestId: Int, descriptor: BluetoothGattDescriptor,
             preparedWrite: Boolean, responseNeeded: Boolean, offset: Int, value: ByteArray?,
         ) {
+            val channel = channelOf(descriptor)
             // Chỉ nhận 0x0001 (bật) / 0x0000 (tắt) ở offset 0, từ chối prepared write rõ ràng.
             val code = when {
-                descriptor.uuid != CCCD_UUID -> BluetoothGatt.GATT_REQUEST_NOT_SUPPORTED
+                descriptor.uuid != CCCD_UUID || channel == null -> BluetoothGatt.GATT_REQUEST_NOT_SUPPORTED
                 preparedWrite -> BluetoothGatt.GATT_REQUEST_NOT_SUPPORTED
                 offset != 0 -> BluetoothGatt.GATT_INVALID_OFFSET
                 value == null || value.size != 2 -> BluetoothGatt.GATT_INVALID_ATTRIBUTE_LENGTH
                 value[1].toInt() != 0 || (value[0].toInt() != 0 && value[0].toInt() != 1) -> BluetoothGatt.GATT_REQUEST_NOT_SUPPORTED
                 else -> BluetoothGatt.GATT_SUCCESS
             }
-            if (code != BluetoothGatt.GATT_SUCCESS) {
+            if (code != BluetoothGatt.GATT_SUCCESS || channel == null) {
                 NavBus.logEvent("cccd_reject addr=${NavLog.addr(device.address)} code=$code")
                 if (responseNeeded) respond(device, requestId, code, offset, null)
                 return
             }
             val enable = value!![0].toInt() == 1
-            // Commit rồi mới trả lời thành công.
+            // Trả lời trước (nhanh), chỉ commit khi stack nhận phản hồi; generation được kiểm tra trong respond().
             synchronized(lock) {
                 if (gen != generation || !running) return
-                val peer = peers.getOrPut(device.address) { Peer(device) }
-                val prevSubscribed = peer.subscribed
-                val prevPending = peer.pending
-                val prevWarn = warnPeers[device.address]
-                if (!enable && inFlight == device.address) inFlightOrphaned = true
-                peer.subscribed = enable
-                if (enable && !prevSubscribed) peer.subscribedAt = SystemClock.elapsedRealtime()
-                if (!enable && warnPeers.remove(device.address) != null) updateWarning()
-                peer.pending = if (enable) lastBuild else null // snapshot ngay khi subscribe
                 if (responseNeeded && !respond(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null)) {
-                    // Stack không nhận phản hồi: hoàn tác, không bơm snapshot.
-                    peer.subscribed = prevSubscribed
-                    peer.pending = prevPending
-                    if (prevWarn != null) { warnPeers[device.address] = prevWarn; updateWarning() }
-                    updateCount()
                     NavBus.logEvent("cccd_rollback addr=${NavLog.addr(device.address)}")
                     return
                 }
-                NavBus.logEvent("cccd_write addr=${NavLog.addr(device.address)} action=${if (enable) "enable" else "disable"} responseNeeded=$responseNeeded")
+                devices.getOrPut(device.address) { device }
+                val p = sched.subscribe(device.address, channel, enable, SystemClock.elapsedRealtime())
+                val ch = if (channel == LinkScheduler.Channel.NAV_V1) "nav" else "data"
+                NavBus.logEvent("cccd_write addr=${NavLog.addr(device.address)} char=$ch action=${if (enable) "enable" else "disable"} responseNeeded=$responseNeeded")
+                if (enable && channel == LinkScheduler.Channel.NAV_V1 && !p.v2) linkUp(device.address, "v1")
+                if (!p.subscribed) linkDown(device.address, "unsubscribe")
                 // Đã có đồng hồ subscribe -> dừng quảng bá BLE để tiết kiệm pin radio & giảm nhiễu sóng
                 if (enable) {
                     stopAdvertisingLocked("subscribed")
                     setState(gen, BleState.CONNECTED, "đã kết nối Watch S5")
-                } else if (peers.values.none { it.subscribed }) {
-                    startAdvertising(gen)
+                } else {
+                    restartAdvertising(gen, "unsubscribe")
                 }
                 updateCount()
                 pump()
             }
             onChange()
+        }
+
+        override fun onCharacteristicWriteRequest(
+            device: BluetoothDevice, requestId: Int, characteristic: BluetoothGattCharacteristic,
+            preparedWrite: Boolean, responseNeeded: Boolean, offset: Int, value: ByteArray?,
+        ) {
+            val c = if (characteristic.uuid == CTRL_UUID && !preparedWrite && offset == 0) FrameCodec.parseControl(value) else null
+            if (c == null) {
+                NavBus.logEvent("ctrl_reject addr=${NavLog.addr(device.address)} len=${value?.size ?: -1}")
+                if (responseNeeded) {
+                    val code = if (characteristic.uuid != CTRL_UUID || preparedWrite) BluetoothGatt.GATT_REQUEST_NOT_SUPPORTED
+                    else if (offset != 0) BluetoothGatt.GATT_INVALID_OFFSET else BluetoothGatt.GATT_INVALID_ATTRIBUTE_LENGTH
+                    respond(device, requestId, code, offset, null)
+                }
+                return
+            }
+            synchronized(lock) {
+                if (gen != generation || !running) return
+                if (responseNeeded && !respond(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null)) return
+                val id = device.address
+                if (!sched.peers.containsKey(id)) return // peer đã bị loại (kẹt/im lặng) hoặc chưa nối: bỏ qua
+                val rxAt = SystemClock.elapsedRealtime()
+                val rtt = sched.control(id, c, rxAt)
+                if (c is FrameCodec.Control.Hello) ctrlLogAt.remove(id)
+                if (rxAt - (ctrlLogAt[id] ?: Long.MIN_VALUE / 2) >= CTRL_LOG_INTERVAL_MS) {
+                    ctrlLogAt[id] = rxAt
+                    val type = when (c) {
+                        is FrameCodec.Control.Hello -> "hello"
+                        is FrameCodec.Control.Keepalive -> "keepalive"
+                        is FrameCodec.Control.Ack -> "ack"
+                        is FrameCodec.Control.Command -> "cmd"
+                        is FrameCodec.Control.WatchLog -> "watch_log"
+                    }
+                    NavBus.logEvent("ctrl_rx type=$type write_type=${if (responseNeeded) "default" else "no_response"} n=${sched.peers[id]?.ctrlRx}")
+                }
+                when (c) {
+                    is FrameCodec.Control.Hello -> {
+                        NavBus.logEvent("hello addr=${NavLog.addr(id)} version=${c.version}")
+                        if (c.version >= FrameCodec.VERSION) linkUp(id, "v2")
+                    }
+                    is FrameCodec.Control.Ack -> {
+                        if (rtt != null) stats.frameRtt(rtt)
+                        if (c.status != 0) {
+                            stats.crcErrors++
+                            NavBus.logEvent("frame_nack addr=${NavLog.addr(id)} id=${c.frameId} status=${c.status}")
+                        }
+                    }
+                    is FrameCodec.Control.Command -> NavBus.logEvent("ctrl_command addr=${NavLog.addr(id)} cmd=${c.cmd} arg=${c.arg}")
+                    is FrameCodec.Control.Keepalive -> Unit
+                    is FrameCodec.Control.WatchLog -> for (line in c.lines) {
+                        if (rxAt - watchLogWindowAt >= 1000L) { watchLogWindowAt = rxAt; watchLogInWindow = 0 }
+                        if (++watchLogInWindow > WATCH_LOG_MAX_PER_SEC) break
+                        NavBus.logEvent("watch_log seq=${c.seq} $line")
+                    }
+                }
+                pump()
+            }
         }
 
         override fun onExecuteWrite(device: BluetoothDevice, requestId: Int, execute: Boolean) {
@@ -479,29 +620,24 @@ class BlePeripheralServer(
         override fun onNotificationSent(device: BluetoothDevice, status: Int) {
             synchronized(lock) {
                 if (gen != generation || !running) return
+                val ok = status == BluetoothGatt.GATT_SUCCESS
                 // Callback chỉ hợp lệ khi slot đang thuộc đúng địa chỉ này; ngược lại bỏ qua hoàn toàn (kể cả deliveryError).
-                if (inFlight != device.address) return
-                val sentPeer = peers[device.address]
-                // Slot mồ côi / peer không còn nối+subscribe: chỉ nhả slot, không đụng trạng thái gửi.
-                val current = !inFlightOrphaned && sentPeer?.subscribed == true
-                if (!current) {
-                    inFlight = null
-                    pump()
-                    return
+                if (sched.inFlight != device.address) return
+                val ms = sched.sent(device.address, ok, SystemClock.elapsedRealtime())
+                if (ms != null) {
+                    if (ok) {
+                        stats.notifyLatency(ms)
+                        NavBus.lastFrameAtMs = SystemClock.elapsedRealtime()
+                    }
+                    if (!ok) {
+                        NavBus.logEvent("notify_sent addr=${NavLog.addr(device.address)} status=$status")
+                        markNotifyError("status=$status")
+                    } else if (NavBus.deliveryError) {
+                        // Chỉ một lần gửi hoàn tất thành công mới xóa lỗi gửi.
+                        NavBus.deliveryError = false
+                        if (NavBus.bleState == BleState.NOTIFY_ERROR) NavBus.setBle(BleState.CONNECTED, "đã kết nối Watch S5")
+                    }
                 }
-                if (status != BluetoothGatt.GATT_SUCCESS) {
-                    NavBus.logEvent("notify_sent addr=${NavLog.addr(device.address)} status=$status")
-                    markNotifyError("status=$status")
-                } else if (sentPeer != null && !sentPeer.sentConfirmed) {
-                    sentPeer.sentConfirmed = true
-                    NavBus.logEvent("notify_sent addr=${NavLog.addr(device.address)} status=$status")
-                }
-                if (status == BluetoothGatt.GATT_SUCCESS && NavBus.deliveryError) {
-                    // Chỉ một lần gửi hoàn tất thành công mới xóa lỗi gửi.
-                    NavBus.deliveryError = false
-                    if (NavBus.bleState == BleState.NOTIFY_ERROR) NavBus.setBle(BleState.CONNECTED, "đã kết nối Watch S5")
-                }
-                inFlight = null
                 pump()
             }
         }
@@ -510,9 +646,14 @@ class BlePeripheralServer(
     companion object {
         val SERVICE_UUID: UUID = UUID.fromString("6e4f0001-b5a3-f393-e0a9-e50e24dcca9e")
         val NAV_UUID: UUID = UUID.fromString("6e4f0002-b5a3-f393-e0a9-e50e24dcca9e")
+        val CTRL_UUID: UUID = UUID.fromString("6e4f0003-b5a3-f393-e0a9-e50e24dcca9e")
+        val DATA_UUID: UUID = UUID.fromString("6e4f0004-b5a3-f393-e0a9-e50e24dcca9e")
         val CCCD_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
         /** Giá trị trả về của build lambda cho khung đã lỗi thời (nguồn đổi): bỏ, không gửi. */
         val STALE_FRAME = ByteArray(0)
-        private const val IN_FLIGHT_TIMEOUT_MS = 2000L
+        private const val ADV_COOLDOWN_MS = 1000L
+        private const val STATS_INTERVAL_MS = 60_000L
+        private const val CTRL_LOG_INTERVAL_MS = 10_000L
+        private const val WATCH_LOG_MAX_PER_SEC = 20
     }
 }

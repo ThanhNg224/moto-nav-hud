@@ -420,3 +420,88 @@ test('đèn đỏ: a = 120 s => yên lặng, quietSec = 120', () => {
   assert.strictEqual(v.quiet, true)
   assert.strictEqual(v.quietSec, 120)
 })
+
+test('ngắt kênh: DATA LOST chỉ khi đang dẫn đường (k 1..3); lúc rảnh (k=0) hoặc chưa có tin thì màn chờ', () => {
+  const shortSt = require('../src/common/status.js')
+  const st1 = h.createState()
+  h.accept(st1, msg({ q: 1, k: 1 }), 0)
+  h.invalidate(st1)
+  const v1 = h.view(st1, 10)
+  assert.strictEqual(v1.mode, 'stale')
+  assert.strictEqual(v1.banner, 'MẤT DỮ LIỆU')
+  const st2 = h.createState()
+  h.accept(st2, msg({ q: 1, k: 2 }), 0)
+  h.invalidate(st2)
+  assert.strictEqual(h.view(st2, 10).banner, 'MẤT DỮ LIỆU')
+  const st3 = h.createState()
+  h.accept(st3, msg({ q: 1, k: 0 }), 0)
+  assert.strictEqual(h.invalidate(st3), null)
+  const v3 = h.view(st3, 10)
+  assert.strictEqual(v3.mode, 'waiting')
+  assert.notStrictEqual(v3.banner, 'MẤT DỮ LIỆU')
+  assert.strictEqual(h.tick(st3, 10), null)
+  assert.strictEqual(shortSt.preRide(shortSt.PHASE.RETRYING).banner, 'Chưa kết nối')
+  const st4 = h.createState()
+  assert.strictEqual(h.invalidate(st4), null)
+  assert.strictEqual(h.view(st4, 10).mode, 'waiting')
+  assert.notStrictEqual(h.view(st4, 10).banner, 'MẤT DỮ LIỆU')
+  // k=0 rồi im lặng quá 3 s (không ngắt kênh): vẫn báo stale như trước
+  const st5 = h.createState()
+  h.accept(st5, msg({ q: 1, k: 0 }), 0)
+  assert.strictEqual(h.view(st5, 3001).mode, 'stale')
+})
+
+test('wantKeepScreenOn: chỉ khi tuyến còn tươi k 1..3', () => {
+  const s = h.createState()
+  assert.strictEqual(h.wantKeepScreenOn(s, 1000), false)
+  h.accept(s, msg({ k: 0, q: 1 }), 1000)
+  assert.strictEqual(h.wantKeepScreenOn(s, 1500), false)
+  for (const k of [1, 2, 3]) {
+    h.accept(s, msg({ k, q: 10 + k }), 2000)
+    assert.strictEqual(h.wantKeepScreenOn(s, 2500), true, 'k=' + k)
+  }
+  h.accept(s, msg({ k: 1, q: 20 }), 3000)
+  assert.strictEqual(h.wantKeepScreenOn(s, 3000 + s.cfg.STALE_MS + 1), false)
+  const l = h.createState()
+  h.accept(l, msg({ k: 1 }), 1000)
+  h.invalidate(l)
+  assert.strictEqual(h.wantKeepScreenOn(l, 1100), false)
+})
+
+test('wantKeepScreenOn: chờ kết nối giữ sáng tối đa 3 phút kể từ lúc hiện trang; đã nối rảnh thì không', () => {
+  const s = h.createState()
+  const t0 = 10000
+  for (const phase of ['SEARCHING', 'CONNECTING', 'AWAIT_FRAME', 'RETRYING']) {
+    assert.strictEqual(h.wantKeepScreenOn(s, t0 + 1000, { phase, shownAt: t0 }), true, phase)
+  }
+  assert.strictEqual(h.wantKeepScreenOn(s, t0 + 1000, { phase: 'CONNECTED_IDLE', shownAt: t0 }), false)
+  assert.strictEqual(h.wantKeepScreenOn(s, t0 + 1000, { phase: 'BT_OFF', shownAt: t0 }), false)
+  assert.strictEqual(h.wantKeepScreenOn(s, t0 + h.WAIT_KEEP_MS - 1, { phase: 'SEARCHING', shownAt: t0 }), true)
+  assert.strictEqual(h.wantKeepScreenOn(s, t0 + h.WAIT_KEEP_MS, { phase: 'SEARCHING', shownAt: t0 }), false)
+  assert.strictEqual(h.wantKeepScreenOn(s, t0 + 1000), false)
+  assert.strictEqual(h.wantKeepScreenOn(s, t0 + 1000, { phase: 'SEARCHING', shownAt: 0 }), false)
+})
+
+test('resume grace: stale bị chặn trong STALE_MS, hết grace thì báo, onLost báo ngay', () => {
+  const s = h.createState()
+  h.accept(s, msg({ k: 1 }), 1000)
+  const wake = 1000 + 60000
+  h.beginResumeGrace(s, wake)
+  assert.strictEqual(h.isStale(s, wake), false)
+  assert.strictEqual(h.tick(s, wake + 100), null)
+  assert.strictEqual(h.wantKeepScreenOn(s, wake + 100), true)
+  assert.strictEqual(h.isStale(s, wake + s.cfg.STALE_MS - 1), false)
+  assert.strictEqual(h.isStale(s, wake + s.cfg.STALE_MS), true)
+  // tin mới trong grace vẫn bình thường
+  const t = h.createState()
+  h.accept(t, msg({ k: 1 }), 1000)
+  h.beginResumeGrace(t, 61000)
+  h.accept(t, msg({ k: 1, q: 2 }), 61500)
+  assert.strictEqual(h.isStale(t, 61600), false)
+  // onLost báo mất ngay trong grace
+  const u = h.createState()
+  h.accept(u, msg({ k: 1 }), 1000)
+  h.beginResumeGrace(u, 61000)
+  h.invalidate(u)
+  assert.strictEqual(h.view(u, 61100).mode, 'stale')
+})

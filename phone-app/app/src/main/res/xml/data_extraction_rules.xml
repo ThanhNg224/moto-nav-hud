@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 12+: allowBackup=false tắt cloud backup nhưng không tắt chuyển dữ liệu sang máy mới. Khóa ghép đồng hồ không bao giờ rời máy. -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="sharedpref" path="watch_pairing.xml" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="sharedpref" path="watch_pairing.xml" />
+    </device-transfer>
+</data-extraction-rules>

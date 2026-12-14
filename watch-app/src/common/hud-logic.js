@@ -117,12 +117,13 @@ function createState(cfg) {
     retired: [],
     lastQ: 0,
     lastRecv: 0,
-    lost: false,      // đã mất dữ liệu/ngắt kênh, chưa có tin mới
+    lost: false,      // ngắt kênh khi đang dẫn đường (tin cuối k 1..3), chưa có tin mới; ngắt lúc rảnh (k=0) không đặt cờ
     clockBack: false, // đồng hồ lùi: coi là mất dữ liệu tới khi có tin mới
     srcLost: false,   // tuổi nguồn đã vượt ngưỡng mất: giữ tới khi có tin TƯƠI (a <= MAX_SOURCE_AGE_MS), đổi phiên hoặc ngắt kênh
     lostVibed: false,
     armed: false,     // chỉ rung mất dữ liệu sau khi đã nhận 1 tin dẫn đường còn tươi
     high: 0,          // mốc đồng hồ cao nhất từ tin chấp nhận gần nhất
+    resumeGraceUntil: 0, // sau khi bật lại màn hình (BLE giữ): tới mốc này không báo stale do timer JS bị tạm dừng
     stepI: null,
     fired: 0 // 0 chưa rung, 1 đã rung 'far', 2 đã rung 'near'
   }
@@ -133,6 +134,7 @@ function stale(state, now) {
   if (now < state.high) state.clockBack = true
   else state.high = now
   if (state.clockBack) return true
+  if (now < state.resumeGraceUntil) return state.srcLost
   var elapsed = now - state.lastRecv
   var limit = state.msg.k === 1 ? state.cfg.NAV_LOST_SOURCE_AGE_MS : state.cfg.MAX_SOURCE_AGE_MS
   // Chỉ chốt khi liên kết còn khỏe (elapsed <= STALE_MS): nếu không, ước lượng không đáng tin (vd đồng hồ nhảy) và BLE im lặng đã báo stale (không chốt)
@@ -190,6 +192,21 @@ function accept(state, msg, now) {
   return { accepted: true, vibe: null, cancel: stepChanged }
 }
 
+// Màn hình vừa bật lại với BLE được giữ: bỏ qua stale trong STALE_MS (onLost của kênh vẫn báo mất ngay)
+function beginResumeGrace(state, now) { state.resumeGraceUntil = now + state.cfg.STALE_MS }
+
+// Chỉ giữ màn hình sáng khi đang hiển thị tuyến còn tươi (k 1..3, chưa stale/mất)
+// Chưa nối xong (đang quét/nối/chờ frame đầu/nối lại): giữ màn hình + BLE tối đa WAIT_KEEP_MS kể từ lúc trang hiện (mở lại thì tính lại)
+var WAIT_KEEP_MS = 180000
+var WAIT_PHASES = { SEARCHING: 1, CONNECTING: 1, AWAIT_FRAME: 1, RETRYING: 1, ERROR: 1 }
+function waitingForLink(phase, now, shownAt) {
+  return !!WAIT_PHASES[phase] && shownAt > 0 && now - shownAt < WAIT_KEEP_MS
+}
+// Giữ màn hình sáng khi có tuyến còn tươi (k 1..3) hoặc đang chờ kết nối (opts = { phase, shownAt }) trong WAIT_KEEP_MS
+function wantKeepScreenOn(state, now, opts) {
+  return hasFreshGuidance(state, now) || !!(opts && waitingForLink(opts.phase, now, opts.shownAt))
+}
+
 function isStale(state, now) { return stale(state, now) }
 
 // Gọi định kỳ; trả 'lost' đúng 1 lần mỗi đợt mất dữ liệu (chỉ khi tin cuối là k=1)
@@ -207,10 +224,11 @@ function tick(state, now) {
 function invalidate(state) {
   if (!state.msg) return null
   var vibe = state.armed && state.msg.k === 1 && !state.lostVibed ? 'lost' : null
+  // Chỉ báo MẤT DỮ LIỆU khi đang dẫn đường (k 1..3); k=0 (rảnh) ngắt kênh = màn chờ bình thường
+  state.lost = state.msg.k !== 0
   state.armed = false
   state.msg = null
   state.srcLost = false
-  state.lost = true
   state.lostVibed = true
   return vibe
 }
@@ -287,6 +305,10 @@ function nextRouteActive(prev, mode, demo, phoneDemo) {
   if (isGuiding(mode)) return (!demo && !phoneDemo) ? true : prev
   return mode === 'waiting' ? false : prev
 }
+// Thí nghiệm vòng đời (cfg.BLE_KEEP_ON_HIDE): có giữ BLE khi trang bị ẩn không. 'nav' = chỉ khi đang dẫn đường thật
+function keepBleOnHide(mode, routeActive, waiting) {
+  return mode === 'always' || (mode === 'nav' && (!!routeActive || !!waiting))
+}
 function shouldCloseMenu(c) {
   return !!c.menuOpen && (!!c.vibe || !canOpenMenu(c))
 }
@@ -320,7 +342,7 @@ function demoMessage(i, q, subTick, ticksPerStep) {
 }
 
 module.exports = {
-  NAMES: NAMES, HAPTIC_PRESETS: HAPTIC_PRESETS, presetLabel: presetLabel, shouldCloseMenu: shouldCloseMenu, canOpenMenu: canOpenMenu, nextRouteActive: nextRouteActive, hasFreshGuidance: hasFreshGuidance, isGuiding: isGuiding, PRESET_ORDER: PRESET_ORDER, applyPreset: applyPreset,
+  NAMES: NAMES, HAPTIC_PRESETS: HAPTIC_PRESETS, presetLabel: presetLabel, shouldCloseMenu: shouldCloseMenu, canOpenMenu: canOpenMenu, nextRouteActive: nextRouteActive, keepBleOnHide: keepBleOnHide, hasFreshGuidance: hasFreshGuidance, wantKeepScreenOn: wantKeepScreenOn, waitingForLink: waitingForLink, WAIT_KEEP_MS: WAIT_KEEP_MS, beginResumeGrace: beginResumeGrace, isGuiding: isGuiding, PRESET_ORDER: PRESET_ORDER, applyPreset: applyPreset,
   arrowAsset: arrowAsset, formatDistance: formatDistance, foldDiacritics: foldDiacritics,
   utf8Decode: utf8Decode, parsePayload: parsePayload, createState: createState, accept: accept, invalidate: invalidate,
   isStale: isStale, quiet: quiet, tick: tick, view: view, demoMessage: demoMessage, DEMO_LENGTH: DEMO.length

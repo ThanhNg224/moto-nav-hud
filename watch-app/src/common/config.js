@@ -23,13 +23,36 @@ module.exports = {
   // false: chỉ dùng kênh C (BLE); tắt hẳn vòng poll kênh A (interconnect) để tiết kiệm pin đồng hồ
   ENABLE_INTERCONNECT: false,
   // BLE
-  BLE_MTU: 185,
+  BLE_MTU: 247,
+  // Chờ callback setBLEMtuSize tối đa ngần này ms rồi mới khám phá service
+  BLE_MTU_WAIT_MS: 1500,
   BLE_FIRST_FRAME_MS: 8000,
   BLE_CONNECT_TIMEOUT_MS: 6000,
+  // Link v2 (docs/protocol.md "BLE link v2"); false = luôn dùng v1 (NAV notify)
+  BLE_V2: true,
+  // Không có HELLO_ACK sau ngần này ms => lùi về v1 trên cùng kết nối
+  BLE_HELLO_TIMEOUT_MS: 3000,
+  // Chu kỳ ghi KEEPALIVE và số phản hồi lỡ liên tiếp trước khi nối lại
+  BLE_KEEPALIVE_MS: 5000,
+  BLE_KEEPALIVE_MISS: 3,
+  // Nối thẳng tới điện thoại đã nhận tin gần nhất (bỏ quét); thất bại thì quét như cũ
+  BLE_DIRECT_CONNECT: true,
+  // Hạn cho cả connect+MTU+getServices+CCCD (getServices riêng đã ~4-5 s trên S5); ngắn hơn thì đồng hồ bỏ link phone vẫn giữ
+  BLE_DIRECT_CONNECT_MS: 9000,
   // Ghim địa chỉ BLE của điện thoại (vd 'AA:BB:CC:DD:EE:FF'); '' = nhận máy đầu tiên khớp service
   BLE_PINNED_ADDRESS: '',
-  // Backoff ngắn (tối đa 3 s) để nối ngay khi điện thoại vừa bật Google Maps
+  // Backoff theo nguyên nhân. Mất link/không thấy máy: ngắn (tối đa 3 s) để nối ngay khi điện thoại vừa bật Google Maps
   BLE_BACKOFF_MS: [500, 1000, 2000, 3000],
+  // Lỗi API/timeout khi nối, khám phá, đăng ký
+  BLE_BACKOFF_ERROR_MS: [1000, 2000, 3000, 5000],
+  // Bluetooth đồng hồ tắt (mã 10001)
+  BLE_BACKOFF_BT_OFF_MS: [3000],
+  // THÍ NGHIỆM vòng đời (docs/HANDOFF.md): giữ BLE khi trang bị ẩn (onHide, tắt màn hình)?
+  // 'nav' (mặc định) = giữ khi đang dẫn đường thật; 'always' = luôn giữ; 'never' = hành vi cũ (hủy BLE khi ẩn)
+  BLE_KEEP_ON_HIDE: 'nav',
+  // Kênh chẩn đoán: gửi nhật ký của đồng hồ lên phone (CTRL WATCH_LOG 0x16) ngay sau HELLO_ACK rồi mỗi WATCH_LOG_MS khi buffer không rỗng
+  WATCH_LOG: true,
+  WATCH_LOG_MS: 10000,
   // Mỗi bước demo kéo dài 4 s, phát nhịp 1 s (luôn nhỏ hơn STALE_MS = 3000 để không bao giờ báo MẤT DỮ LIỆU)
   DEMO_STEP_MS: 4000,
   DEMO_TICK_MS: 1000

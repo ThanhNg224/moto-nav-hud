@@ -1,0 +1,68 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="inst_title">Install on watch</string>
+    <string name="inst_entry">Install MotoNav on the watch</string>
+    <string name="inst_entry_sub">Direct install over Bluetooth, no Notify needed</string>
+    <string name="inst_intro">MotoNav installs the watch app over Bluetooth with your own pairing key, taken from a Mi Fitness log. The key stays on this phone.</string>
+
+    <string name="inst_step1_title">1. Export a log in Mi Fitness</string>
+    <string name="inst_step1_sub">Mi Fitness → Profile → About this app → quickly tap the logo (not the version text) 10 or more times → confirm. A …log.zip file is saved to Download/wearablelog. Do not unpair or reset the watch, because that changes the key.</string>
+    <string name="inst_step2_title">2. Import the key from the log</string>
+    <string name="inst_step2_none">No key yet. Pick the newest log.zip.</string>
+    <string name="inst_step2_saved">Key saved for watch %1$s</string>
+    <string name="inst_step2_cleanup">After importing, delete the Download/wearablelog folder: the log contains your pairing key.</string>
+    <string name="inst_step3_title">3. Pause other watch apps</string>
+    <string name="inst_step3_sub">Other watch companion apps that talk to the watch, such as Mi Fitness and Notify for Xiaomi, can disturb the Bluetooth link while installing. Open each app info → Force stop, or revoke their \'Nearby devices\' (Bluetooth) permission, or disable them during the install. Turn them back on afterwards.</string>
+    <string name="inst_step4_title">4. Install on the watch</string>
+    <string name="inst_step4_sub">Bundled build: %1$s (code %2$d). Keep the watch close and its screen on.</string>
+    <string name="inst_step4_missing">This build has no bundled watch package (run tools/sync-rpk.sh and rebuild).</string>
+
+    <string name="inst_btn_import">Import key</string>
+    <string name="inst_btn_mifit">Force stop Mi Fitness</string>
+    <string name="inst_btn_install">Install on watch</string>
+    <string name="inst_btn_cancel">Cancel</string>
+    <string name="inst_btn_forget">Forget key</string>
+    <string name="inst_btn_uninstall">Remove app from watch</string>
+
+    <string name="inst_status_idle">Ready</string>
+    <string name="inst_status_reading">Reading the log file…</string>
+    <string name="inst_status_connecting">Connecting to the watch…</string>
+    <string name="inst_status_handshake">Authenticating…</string>
+    <string name="inst_status_checking">Checking apps on the watch…</string>
+    <string name="inst_status_sending">Sending %1$d%%</string>
+    <string name="inst_status_verifying">Sent, waiting for the watch to install…</string>
+    <string name="inst_status_uninstalling">Removing the app…</string>
+
+    <string name="inst_ok_installed">MotoNav (code %1$d) is installed on the watch. You can reopen Mi Fitness.</string>
+    <string name="inst_ok_uptodate">The watch already has the latest build (code %1$d).</string>
+    <string name="inst_ok_uninstalled">MotoNav was removed from the watch.</string>
+    <string name="inst_ok_not_installed">MotoNav is not installed on the watch.</string>
+    <string name="inst_ok_versions">Watch=%1$d, bundled=%2$d</string>
+    <string name="inst_key_saved">Key saved. Delete the Download/wearablelog folder.</string>
+    <string name="inst_key_forgotten">Key removed from this phone.</string>
+    <string name="inst_key_none">No pairing key found in this file. Export a new log in Mi Fitness and pick the newest file.</string>
+    <string name="inst_key_read_failed">Could not read the file. Pick the …log.zip file.</string>
+    <string name="inst_pick_device">Choose your watch</string>
+    <string name="inst_no_mifit">Mi Fitness is not installed on this phone.</string>
+    <string name="inst_confirm_uninstall">Remove MotoNav from the watch?</string>
+    <string name="inst_confirm_forget">Delete the saved pairing key? You will need to import it again to install.</string>
+
+    <string name="inst_err_bt_off">Bluetooth is off. Turn it on and try again.</string>
+    <string name="inst_err_permission">MotoNav needs the Nearby devices permission to connect to the watch.</string>
+    <string name="inst_err_no_key">No key yet. Do steps 1 and 2 first.</string>
+    <string name="inst_err_not_paired">The watch is no longer paired with this phone. Pair it again in Mi Fitness, export a new log, and import the key again.</string>
+    <string name="inst_err_connect">Could not connect to the watch. Mi Fitness may be holding the link: force stop Mi Fitness and try again. Keep the watch close.</string>
+    <string name="inst_err_timeout">The watch did not respond. Force stop Mi Fitness, wake the watch screen, and try again.</string>
+    <string name="inst_err_protocol">The watch answered unexpectedly (the protocol may have changed). Please send the logs to the developer.</string>
+    <string name="inst_err_auth">The key is wrong or outdated (the watch was paired again). Export a new Mi Fitness log, import the key again, force stop Mi Fitness, and retry.</string>
+    <string name="inst_err_busy">The watch storage is full or the watch is busy. Free some space and try again.</string>
+    <string name="inst_err_incompatible">The watch refused this package (incompatible or wrong version).</string>
+    <string name="inst_err_rejected">The watch refused the install.</string>
+    <string name="inst_err_transfer">The link dropped while sending. Keep the watch close, stop Mi Fitness, and try again.</string>
+    <string name="inst_err_verify">Sending finished, but the watch version could not be confirmed (the link may have dropped). The install may still have completed: open the MotoNav app on the watch or try again. Pause Mi Fitness and Notify for Xiaomi to avoid link drops.</string>
+    <string name="inst_err_uninstall">The watch refused to remove the app.</string>
+    <string name="inst_err_bad_rpk">The watch package bundled in MotoNav is missing or damaged.</string>
+    <string name="inst_err_cancelled">Cancelled.</string>
+    <string name="inst_entry_settings">Install / update watch app</string>
+    <string name="inst_entry_versions">On watch: %1$s · bundled: %2$d</string>
+</resources>

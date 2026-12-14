@@ -5,6 +5,7 @@ const h = require('../src/common/hud-logic.js')
 const bleT = require('../src/common/transport-ble.js')
 const i18n = require('../src/common/i18n.js')
 const S = require('../src/common/status.js')
+const cfg = require('../src/common/config.js')
 
 const base = { v: 1, p: 'MOTONAV1', z: 100, q: 1, i: 1, a: 0, k: 1, m: 3, x: 0, d: 500, s: 'Nguyễn Văn Linh', e: '12:45', r: 4200 }
 const msg = (o) => h.parsePayload(Object.assign({}, base, o))
@@ -267,7 +268,7 @@ test('BLE phase: 10001 = BT_OFF (scan fail, giữ nguyên nhân); lỗi khác/ti
   r.tr.start()
   r.m.scanOpts.fail({}, 10001)
   assert.strictEqual(r.ph[r.ph.length - 1], 'BT_OFF:10001')
-  t.mock.timers.tick(500)
+  t.mock.timers.tick(cfg.BLE_BACKOFF_BT_OFF_MS[0]) // backoff riêng khi Bluetooth tắt
   assert.strictEqual(r.ph[r.ph.length - 1], 'BT_OFF:10001') // không nhấp nháy khi quét lại
   r.m.onFound([{ deviceId: 'AA:BB', data: adv() }]) // có kết quả: BT đã bật
   assert.strictEqual(r.ph.includes('SEARCHING'), true)
@@ -309,7 +310,7 @@ test('BLE phase: 10001 = BT_OFF (scan fail, giữ nguyên nhân); lỗi khác/ti
   r = rig(t)
   r.tr.start()
   r.m.scanOpts.fail({}, 10001)
-  t.mock.timers.tick(500)
+  t.mock.timers.tick(cfg.BLE_BACKOFF_BT_OFF_MS[0])
   assert.strictEqual(r.ph[r.ph.length - 1], 'BT_OFF:10001')
   r.m.scanOpts.success()
   assert.strictEqual(r.ph[r.ph.length - 1], 'SEARCHING')

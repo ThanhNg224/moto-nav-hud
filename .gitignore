@@ -29,3 +29,9 @@ spikes/*/build/
 spikes/*/dist/
 spikes/*/out/
 spikes/*/node_modules/
+
+# Built watch package bundled into the phone app (made by tools/sync-rpk.sh)
+phone-app/app/src/main/assets/motonav-watch.rpk
+# Local working notes and raw reviewer outputs
+docs/HANDOFF.md
+docs/research/*.json

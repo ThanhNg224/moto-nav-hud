@@ -46,6 +46,13 @@ class SettingsActivity : Activity() {
     private lateinit var listenerPerm: Perm
     private lateinit var batteryPerm: Perm
     private lateinit var tokenRow: Item
+    private lateinit var installRow: Item
+    private lateinit var statLink: UiRailRow
+    private lateinit var statFrame: UiRailRow
+    private lateinit var statReconnects: UiRailRow
+    private lateinit var statDisc: UiRailRow
+    private lateinit var statMtu: UiRailRow
+    private lateinit var statWatch: UiRailRow
     private lateinit var demoRow: Item
     private lateinit var captureRow: Item
     private lateinit var captureSw: Switch
@@ -60,6 +67,15 @@ class SettingsActivity : Activity() {
     private var resumed = false
 
     private val refresh: () -> Unit = { main.post { if (resumed) render() } }
+
+    /** Tuổi gói gửi gần nhất tăng theo thời gian dù không có sự kiện nào: vẽ lại mỗi giây khi màn đang hiện. */
+    private val tick = object : Runnable {
+        override fun run() {
+            if (!resumed) return
+            renderLinkStatus()
+            main.postDelayed(this, 1000)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -82,6 +98,7 @@ class SettingsActivity : Activity() {
         body.addView(group(R.string.ui_set_group_maps, mapsCard()), groupParams())
         body.addView(group(R.string.ui_set_group_perms, permsCard()), groupParams())
         body.addView(group(R.string.ui_set_group_pair, pairCard()), groupParams())
+        body.addView(group(R.string.stat_group, statusCard()), groupParams())
         body.addView(group(R.string.ui_set_group_adv, advancedCard()), groupParams())
         body.addView(
             ui.text(12f, c.dim).apply {
@@ -99,10 +116,12 @@ class SettingsActivity : Activity() {
         NavBus.addListener(refresh)
         refreshCaptureCount()
         render()
+        main.postDelayed(tick, 1000)
     }
 
     override fun onPause() {
         resumed = false
+        main.removeCallbacks(tick)
         NavBus.removeListener(refresh)
         super.onPause()
     }
@@ -343,7 +362,47 @@ class SettingsActivity : Activity() {
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
         tokenRow = item(UiIcon.KEY, getString(R.string.ui_pair_title), null, change) { showTokenDialog() }
-        return card(tokenRow.root)
+        installRow = item(UiIcon.PLAY, getString(R.string.inst_entry_settings), getString(R.string.inst_entry_sub), chevron()) { startActivity(android.content.Intent(this, dev.motonavhud.install.InstallActivity::class.java)) }
+        return card(
+            tokenRow.root,
+            item(UiIcon.PLAY, getString(R.string.onb_entry), getString(R.string.onb_entry_sub), chevron()) { startActivity(android.content.Intent(this, OnboardingActivity::class.java)) }.root,
+            installRow.root,
+        )
+    }
+
+    /** Link BLE (chỉ đọc từ [NavBus]) và nút xuất log chẩn đoán. */
+    private fun statusCard(): View {
+        statLink = UiRailRow(ui, getString(R.string.stat_link))
+        statFrame = UiRailRow(ui, getString(R.string.stat_frame))
+        statReconnects = UiRailRow(ui, getString(R.string.stat_reconnects))
+        statDisc = UiRailRow(ui, getString(R.string.stat_last_disc))
+        statMtu = UiRailRow(ui, getString(R.string.stat_mtu))
+        statWatch = UiRailRow(ui, getString(R.string.stat_watch_ver))
+        val rows = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(ui.dp(12), 0, ui.dp(12), 0)
+            listOf(statLink, statFrame, statReconnects, statDisc, statMtu, statWatch).forEach { addView(it) }
+        }
+        val export = item(UiIcon.TERMINAL, getString(R.string.diag_export_title), getString(R.string.diag_export_sub), chevron()) { DiagnosticExport.share(this) }
+        return card(rows, export.root)
+    }
+
+    private fun renderLinkStatus() {
+        val state = linkState(NavBus.serviceRunning, NavBus.subscribers, NavBus.bleState, NavBus.linkProto)
+        val (text, color) = when (state) {
+            LinkState.IDLE -> R.string.stat_link_idle to c.dim
+            LinkState.ADVERTISING -> R.string.stat_link_adv to c.warn
+            LinkState.CONNECTED_V1 -> R.string.stat_link_v1 to c.accent
+            LinkState.CONNECTED_V2 -> R.string.stat_link_v2 to c.accent
+        }
+        statLink.set(getString(text), null, color)
+        val age = frameAgeMs(NavBus.lastFrameAtMs, android.os.SystemClock.elapsedRealtime())
+        statFrame.set(if (age < 0) getString(R.string.stat_frame_none) else getString(R.string.stat_frame_age, (age / 1000).toInt()), null, null)
+        statReconnects.set(maxOf(0, NavBus.linkConnects - 1).toString(), null, null)
+        statDisc.set(NavBus.lastDisconnect.ifEmpty { getString(R.string.stat_none) }, null, null)
+        statMtu.set(if (NavBus.linkMtu > 0) NavBus.linkMtu.toString() else getString(R.string.stat_unknown), null, null)
+        val wv = Prefs.watchAppVersion(this)
+        statWatch.set(if (wv > 0) getString(R.string.stat_watch_ver_val, wv.toInt()) else getString(R.string.stat_unknown), null, null)
     }
 
     private fun advancedCard(): View {
@@ -454,9 +513,14 @@ class SettingsActivity : Activity() {
         placesRow.sub.visibility = View.VISIBLE
 
         renderPerms()
+        renderLinkStatus()
 
         setIfChanged(tokenRow.sub, maskToken(Prefs.token(this)))
         tokenRow.sub.visibility = View.VISIBLE
+        val wv = Prefs.watchAppVersion(this).toInt()
+        val bv = Prefs.bundledWatchVersion(this).toInt()
+        setIfChanged(installRow.sub, getString(R.string.inst_entry_versions, if (wv > 0) wv.toString() else getString(R.string.stat_unknown), bv))
+        installRow.sub.visibility = View.VISIBLE
         setIfChanged(demoRow.title, getString(if (NavBus.demo) R.string.ui_demo_stop else R.string.ui_adv_demo_title))
         setIfChanged(clearRow.title, if (captureCount >= 0) getString(R.string.ui_capture_clear_count, captureCount) else getString(R.string.ui_capture_clear))
         setIfChanged(payload, NavBus.lastPayload.ifEmpty { getString(R.string.ui_payload_empty) })
