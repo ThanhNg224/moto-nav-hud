@@ -10,6 +10,7 @@ var T0 = Date.now()
 var ring = []
 var counts = {}
 var lastFlush = 0
+var flusher = null   // transport-ble đăng ký: xả ring lên phone ngay (hide/show) thay vì chờ WATCH_LOG_MS
 
 // ASCII thuần (bỏ dấu tiếng Việt), che địa chỉ MAC; đủ để một dòng = số byte = số ký tự
 function clean(s) {
@@ -84,7 +85,8 @@ function log() {
   try { console.log(PREFIX + text) } catch (e) {}
 }
 
-// Đếm sự kiện lặp (frame...), gộp thành tối đa 1 dòng mỗi 10 giây để tránh spam log trên đồng hồ
+// Đếm sự kiện lặp (frame...), gộp thành tối đa 1 dòng console mỗi 10 giây; KHÔNG vào ring (không chiếm 1 trong 60 dòng WATCH_LOG,
+// transport-ble đã tóm tắt bộ đếm trong các dòng 'ev ...')
 function count(name, n) {
   if (!cfg.DEBUG_LOG) return
   counts[name] = (counts[name] || 0) + (n == null ? 1 : n)
@@ -94,9 +96,9 @@ function count(name, n) {
   var o = []
   for (var k in counts) o.push(k + '=' + counts[k])
   counts = {}
-  log('counts', o.join(' '))
+  try { console.log(PREFIX + 'counts ' + o.join(' ')) } catch (e) {}
 }
 
 loadPrev()
 
-module.exports = { persist: persist, settle: settle, _setStore: function (st) { store = st; loaded = true; active = true; lastPersist = 0 }, log: log, count: count, take: take, size: function () { return ring.length }, clear: function () { ring = [] } }
+module.exports = { setFlusher: function (f) { flusher = f }, flush: function () { if (flusher) flusher() }, persist: persist, settle: settle, _setStore: function (st) { store = st; loaded = true; active = true; lastPersist = 0 }, log: log, count: count, take: take, size: function () { return ring.length }, clear: function () { ring = [] } }

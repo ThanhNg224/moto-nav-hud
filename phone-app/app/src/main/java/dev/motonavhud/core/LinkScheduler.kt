@@ -84,7 +84,6 @@ class LinkScheduler(
             p.v1Subscribed = enable
             if (!enable) warnings.remove(id)
         } else {
-            p.engaged = true
             p.dataSubscribed = enable
             if (!enable) {
                 p.ctrl.clear()

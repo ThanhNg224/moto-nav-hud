@@ -332,4 +332,11 @@ class LinkSchedulerTest {
         val navMeta = s.next(now)!!
         assertEquals(FrameCodec.KIND_NAV.toByte(), navMeta.bytes[1])
     }
+
+    @Test fun dataDisableDoesNotMarkPeerEngaged() {
+        s.connect("A", now)
+        s.subscribe("A", LinkScheduler.Channel.DATA, false, now)
+        now += 15_100
+        assertEquals(listOf(LinkScheduler.Action.Drop("A", "no_subscribe", 15_100)), s.poll(now))
+    }
 }

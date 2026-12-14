@@ -195,7 +195,9 @@ test('v2: MTU 247, notify DATA rồi ghi HELLO; HELLO_ACK -> nhận khung NAV, g
   tr.stop()
 })
 
-test('v2: lỡ BLE_KEEPALIVE_MISS phản hồi liên tiếp => đóng và nối lại (nối thẳng tới máy đã nhớ, không quét)', (t) => {
+test('v2: lỡ BLE_KEEPALIVE_MISS phản hồi liên tiếp => đóng và nối lại (nối thẳng khi bật BLE_DIRECT_CONNECT)', (t) => {
+  cfg.BLE_DIRECT_CONNECT = true
+  t.after(() => { cfg.BLE_DIRECT_CONNECT = false })
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
   const m = mock(); let lost = 0
   const tr = bleT.create({ onMessage: () => true, onStatus() {}, onLost: () => lost++ }, m.api, {})
@@ -315,7 +317,9 @@ test('v2: khung CRC sai không lên HUD và được ACK status=1', (t) => {
   tr.stop()
 })
 
-test('nối thẳng thành công rồi rớt lần nữa => vẫn nối thẳng (không quét)', (t) => {
+test('nối thẳng thành công rồi rớt lần nữa => vẫn nối thẳng (khi bật BLE_DIRECT_CONNECT)', (t) => {
+  cfg.BLE_DIRECT_CONNECT = true
+  t.after(() => { cfg.BLE_DIRECT_CONNECT = false })
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
   const m = mock(); const mem = {}
   const tr = bleT.create({ onMessage: () => true, onStatus() {}, onLost() {} }, m.api, mem)
@@ -342,7 +346,9 @@ test('nối thẳng thành công rồi rớt lần nữa => vẫn nối thẳng 
   tr.stop()
 })
 
-test('cold start: peer đã lưu được nạp => nối thẳng trước; thất bại => xóa peer và quét ngay (0 ms); frame đầu lưu peer', (t) => {
+test('cold start: peer đã lưu được nạp => nối thẳng trước (khi bật BLE_DIRECT_CONNECT); thất bại => xóa peer và quét ngay (0 ms)', (t) => {
+  cfg.BLE_DIRECT_CONNECT = true
+  t.after(() => { cfg.BLE_DIRECT_CONNECT = false })
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
   const kv = { peer: JSON.stringify({ id: 'AA:BB', addressType: 'RANDOM' }) }
   const sets = []
@@ -370,6 +376,8 @@ test('cold start: peer đã lưu được nạp => nối thẳng trước; thấ
 })
 
 test('nối thẳng: getServices chậm ~4.5 s vẫn thành công, không quét', (t) => {
+  cfg.BLE_DIRECT_CONNECT = true
+  t.after(() => { cfg.BLE_DIRECT_CONNECT = false })
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
   const kv = { peer: JSON.stringify({ id: 'AA:BB', addressType: 'RANDOM' }) }
   const store = { get(o) { o.success(kv[o.key] || o.default); o.complete() }, set() {} }
@@ -392,6 +400,8 @@ test('nối thẳng: getServices chậm ~4.5 s vẫn thành công, không quét'
 })
 
 test('nối thẳng quá hạn: disconnect + close thiết bị TRƯỚC khi quét ngay (0 ms)', (t) => {
+  cfg.BLE_DIRECT_CONNECT = true
+  t.after(() => { cfg.BLE_DIRECT_CONNECT = false })
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
   const kv = { peer: JSON.stringify({ id: 'AA:BB', addressType: 'RANDOM' }) }
   const store = { get(o) { o.success(kv[o.key] || o.default); o.complete() }, set() {} }
@@ -425,5 +435,17 @@ test('v2.1: nhận khung 16 KB (KIND.VECTOR/IMAGE) qua onFrame và gửi COMMAND
   assert.strictEqual(tr.sendCommand(1, 1), true)
   m.writeOpts.success() // flush ACK
   assert.deepStrictEqual(m.writes[m.writes.length - 1].b, [0x15, 1, 1])
+  tr.stop()
+})
+
+test('mặc định BLE_DIRECT_CONNECT=false: cold start có peer vẫn quét ngay, không nối thẳng', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  const kv = { peer: JSON.stringify({ id: 'AA:BB', addressType: 'RANDOM' }) }
+  const store = { get(o) { o.success(kv[o.key] || o.default); o.complete() }, set() {} }
+  const m = mock()
+  const tr = bleT.create({ onMessage: () => true, onStatus() {}, onLost() {} }, m.api, {}, store)
+  tr.start()
+  assert.strictEqual(m.log.filter((l) => l[0] === 'scan').length, 1)
+  assert.strictEqual(m.log.filter((l) => l[0] === 'connect').length, 0)
   tr.stop()
 })

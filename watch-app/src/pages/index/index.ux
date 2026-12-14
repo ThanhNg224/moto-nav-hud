@@ -559,10 +559,14 @@ export default {
       }
       hud.beginResumeGrace(live, Date.now())
       L.log('ev show', 'resume_ble=1', 'hidden_rx=' + hiddenRx, 'channel=' + (channel || '-'))
+      L.persist(true)
+      L.flush()
       this.syncMenuLabels()
       this.render()
     } else {
       L.log('ev show', 'resume_ble=0')
+      L.persist(true)
+      L.flush()
       this.startAll()
     }
   },
@@ -576,11 +580,13 @@ export default {
       hiddenRx = 0
       L.log('ev hide', 'keep_ble=1', 'mode=' + cfg.BLE_KEEP_ON_HIDE, 'waiting=' + (waiting ? 1 : 0), 'phase=' + connPhase)
       L.persist(true)
+      L.flush()
       if (tickTimer) { clearInterval(tickTimer); tickTimer = null }
       this.stopDemo()
       this.restoreBrightness()
     } else {
       L.log('ev hide', 'keep_ble=0', 'mode=' + cfg.BLE_KEEP_ON_HIDE, 'waiting=' + (waiting ? 1 : 0), 'phase=' + connPhase)
+      L.persist(true)   // không flush trước stopAll(stopHub): bản lưu quay lại thành 'prev' ở phiên sau
       this.stopAll(true, 'hide', true)
     }
     this.refreshStatus()
@@ -588,7 +594,10 @@ export default {
   onDestroy() {
     visible = false
     pageGen++
-    this.stopAll(true, 'destroy', cfg.BLE_KEEP_ON_HIDE === 'never')
+    L.log('ev destroy', 'phase=' + connPhase)
+    L.persist(true)   // không flush trước stopAll(stopHub): bản lưu quay lại thành 'prev' ở phiên sau
+    // Luôn dừng hub: thoát app phải ngắt GATT ngay (không để phone giữ link zombie tới keepalive 45 s)
+    this.stopAll(true, 'destroy', true)
   },
 
   captureBrightnessBaseline(my) {

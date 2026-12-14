@@ -387,3 +387,11 @@ test('dấu tin cũ: khóa quiet.mark (vi/en) và gắn trong index.ux', () => {
   assert.ok(ux.includes('{{quietMark}}'))
   assert.ok(ux.includes("i18n.t('quiet.mark', v.quietSec)"))
 })
+
+test('onDestroy: luôn dừng hub (stopHub=true) và persist (không flush) log trước khi ngắt', () => {
+  const ux = fs.readFileSync(__dirname + '/../src/pages/index/index.ux', 'utf8')
+  const body = ux.match(/onDestroy\(\)\s*\{([\s\S]*?)\n  \},/)[1]
+  assert.ok(/stopAll\(true, 'destroy', true\)/.test(body))
+  assert.ok(body.indexOf('L.persist(true)') >= 0 && body.indexOf('L.persist(true)') < body.indexOf('stopAll('))
+  assert.ok(!body.includes('L.flush()'))
+})

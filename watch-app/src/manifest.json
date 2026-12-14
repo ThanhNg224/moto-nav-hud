@@ -1,8 +1,8 @@
 {
   "package": "dev.motonavhud.app",
   "name": "MotoNav",
-  "versionName": "0.5.6",
-  "versionCode": 18,
+  "versionName": "0.5.14",
+  "versionCode": 26,
   "icon": "/common/icon.png",
   "display": { "backgroundColor": "#000000" },
   "simulationVersion": "default",
@@ -14,7 +14,8 @@
     { "name": "system.storage" },
     { "name": "system.interconnect" },
     { "name": "system.bluetooth.ble" },
-    { "name": "system.configuration" }
+    { "name": "system.configuration" },
+    { "name": "system.app" }
   ],
   "config": { "logLevel": "log", "designWidth": 480 },
   "router": {

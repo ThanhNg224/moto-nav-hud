@@ -79,6 +79,7 @@ class BlePeripheralServer(
     private var advPending: Runnable? = null
     private var advResumePending: Runnable? = null
     private var advVerifyPending: Runnable? = null
+    private var advEnableReason: String? = null   // chỉ set khi app gọi enableAdvertising; xóa sau callback
     private var advFreshPending: Runnable? = null
     private val advCooldown = Cooldown(ADV_COOLDOWN_MS)
     private var lastAdvReenableAt = 0L
@@ -151,22 +152,29 @@ class BlePeripheralServer(
         if (NavBus.subscribers == 0) NavBus.deliveryError = false // peer bị ảnh hưởng đã hết
     }
 
-    /** Trả null nếu chạy được, ngược lại là lý do (tiếng Việt). Gọi lại sau stop() để dựng lại server. */
-    fun start(): String? = synchronized(lock) {
+    sealed class StartResult {
+        object Ok : StartResult()
+        data class Error(val message: String, val recoverable: Boolean, val btOff: Boolean = false) : StartResult()
+    }
+
+    /** Trả [StartResult.Ok] nếu chạy được, ngược lại là [StartResult.Error]. Gọi lại sau stop() để dựng lại server. */
+    fun start(): StartResult = synchronized(lock) {
         if (running) stopLocked()
         if (Build.VERSION.SDK_INT >= 31) {
             for (p in listOf(Manifest.permission.BLUETOOTH_ADVERTISE, Manifest.permission.BLUETOOTH_CONNECT)) {
-                if (ContextCompat.checkSelfPermission(ctx, p) != PackageManager.PERMISSION_GRANTED) return "thiếu quyền $p"
+                if (ContextCompat.checkSelfPermission(ctx, p) != PackageManager.PERMISSION_GRANTED) {
+                    return StartResult.Error("thiếu quyền $p", recoverable = false)
+                }
             }
         }
         try {
             ensureBleHandler()
             val manager = ctx.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
-            val adapter = manager.adapter ?: return "máy không có Bluetooth"
-            if (!adapter.isEnabled) return "Bluetooth đang tắt"
-            val adv = adapter.bluetoothLeAdvertiser ?: return "máy không hỗ trợ BLE advertising"
+            val adapter = manager.adapter ?: return StartResult.Error("máy không có Bluetooth", recoverable = false)
+            if (!adapter.isEnabled) return StartResult.Error("Bluetooth đang tắt", recoverable = true, btOff = true)
+            val adv = adapter.bluetoothLeAdvertiser ?: return StartResult.Error("máy không hỗ trợ BLE advertising", recoverable = false)
             val gen = ++generation
-            val server = manager.openGattServer(ctx, GattCb(gen)) ?: return "không mở được GATT server"
+            val server = manager.openGattServer(ctx, GattCb(gen)) ?: return StartResult.Error("không mở được GATT server", recoverable = true)
 
             // Không characteristic nào đọc được: người lạ không đọc được snapshot.
             fun notifyChar(uuid: UUID) = BluetoothGattCharacteristic(uuid, BluetoothGattCharacteristic.PROPERTY_NOTIFY, 0).apply {
@@ -187,24 +195,27 @@ class BlePeripheralServer(
             navChar = nav
             dataChar = data
             advertiser = adv
-            includeName = true
+            // Scan response: UUID (18 B) + tên (2 + len) <= 31 => tên <= 11 byte UTF-8; dài hơn thì bỏ tên ngay từ đầu
+            includeName = runCatching { (adapter.name?.toByteArray(Charsets.UTF_8)?.size ?: 0) <= 11 }.getOrDefault(true)
             running = true
             NavBus.logEvent("gatt_open gen=$gen")
             if (!server.addService(service)) {
                 NavBus.logEvent("gatt_add_rejected gen=$gen")
                 stopLocked()
-                return "addService thất bại"
+                return StartResult.Error("addService thất bại", recoverable = true)
             }
-            null
+            StartResult.Ok
         } catch (e: Exception) {
             stopLocked()
-            "lỗi BLE: ${e.javaClass.simpleName}"
+            StartResult.Error("lỗi BLE: ${e.javaClass.simpleName}", recoverable = true)
         }
     }
 
     fun stop(reason: String = "svc_stop", releaseThread: Boolean = false) {
         synchronized(lock) {
-            upAt.keys.toList().forEach { linkDown(it, reason) }   // log giải thích việc rớt link khi dừng
+            val hadLink = upAt.isNotEmpty()
+            upAt.keys.toList().forEach { linkDown(it, reason) }   // log giải thích việc rớt link khi dừng (kèm link_stats)
+            if (!hadLink) NavBus.logEvent(stats.summary())
             stopLocked()
             if (releaseThread) {
                 bleThread?.quitSafely()
@@ -237,6 +248,7 @@ class BlePeripheralServer(
         advSetStarting = false
         advHardwareEnabled = false
         advDisabledByController = false
+        advEnableReason = null
         advertising = false
     }
 
@@ -305,7 +317,7 @@ class BlePeripheralServer(
             if (now - lastAdvHealthCheckAt >= IDLE_ADV_HEALTH_CHECK_MS) {
                 lastAdvHealthCheckAt = now
                 if (!advHardwareEnabled && !advSetStarting && advPending == null) {
-                    ensureAdvertisingEnabled(generation)
+                    ensureAdvertisingEnabled(generation, reason = "health")
                 }
             }
             if (changed) {
@@ -332,6 +344,9 @@ class BlePeripheralServer(
         connectedAt.remove(id)
         firstNotified.remove(id)
         runCatching { dev?.let { gatt?.cancelConnection(it) } }
+        if (sched.subscriberCount == 0) {
+            syncAdvertisingStateLocked(generation)
+        }
         restartAdvertising(generation, "peer_$reason")
     }
 
@@ -354,6 +369,7 @@ class BlePeripheralServer(
         val now = SystemClock.elapsedRealtime()
         lastDownAt = now
         NavBus.logEvent("link_down addr=${NavLog.addr(id)} reason=$reason up_ms=${now - up}")
+        NavBus.logEvent(stats.summary())
     }
 
     /** Gửi gói kế tiếp nếu slot toàn server đang rảnh. Gọi dưới [lock]. */
@@ -400,6 +416,20 @@ class BlePeripheralServer(
 
     // Luôn quảng bá nhanh (LOW_LATENCY/HIGH) khi chưa có đồng hồ subscribe: đồng hồ mở muộn vẫn thấy ngay.
     // Hai lần bắt đầu cách nhau tối thiểu ADV_COOLDOWN_MS (lần sau được hẹn lại, không bị bỏ).
+    private fun fastAdvParams(): AdvertisingSetParameters = AdvertisingSetParameters.Builder()
+        .setLegacyMode(true)
+        .setConnectable(true)
+        .setScannable(true)
+        .setInterval(AdvertisingSetParameters.INTERVAL_LOW)
+        .setTxPowerLevel(AdvertisingSetParameters.TX_POWER_HIGH)
+        .build()
+
+    private fun syncAdvertisingStateLocked(gen: Int) {
+        if (gen == generation && running && sched.subscriberCount == 0 && (advHardwareEnabled || advertising)) {
+            setState(gen, BleState.ADVERTISING, "đang tìm đồng hồ" + if (includeName) "" else " (không kèm tên)")
+        }
+    }
+
     private fun startAdvertising(gen: Int) {
         val adv = advertiser ?: return
         if (advSetStarting || advSet != null || advCallback != null || advPending != null || gen != generation) return
@@ -419,14 +449,8 @@ class BlePeripheralServer(
         }
         advCooldown.mark(now)
         val data = AdvertiseData.Builder().setIncludeDeviceName(false).addServiceUuid(ParcelUuid(SERVICE_UUID)).build()
-        val scan = AdvertiseData.Builder().setIncludeDeviceName(includeName).build()
-        val params = AdvertisingSetParameters.Builder()
-            .setLegacyMode(true)
-            .setConnectable(true)
-            .setScannable(true)
-            .setInterval(AdvertisingSetParameters.INTERVAL_LOW)
-            .setTxPowerLevel(AdvertisingSetParameters.TX_POWER_HIGH)
-            .build()
+        val scan = scanResponseData()
+        val params = fastAdvParams()
         val cb = AdvSetCb(gen)
         advSetCallback = cb
         advSetStarting = true
@@ -436,10 +460,27 @@ class BlePeripheralServer(
         } catch (e: Exception) {
             advSetStarting = false
             advSetCallback = null
+            if (e is IllegalArgumentException && includeName) {
+                // Tham số legacy + scan response quá lớn: stack ném IllegalArgumentException thay vì callback DATA_TOO_LARGE
+                NavBus.logEvent("adv_set_retry_no_name")
+                includeName = false
+                advCooldown.reset()
+                startAdvertising(gen) // includeName=false nên lần sau không còn nhánh này: không lặp
+                return
+            }
             NavBus.logEvent("adv_set_fallback err=${e.javaClass.simpleName}")
             startLegacyAdvertising(gen)
         }
     }
+
+    /**
+     * Scan response: UUID 128-bit (2 + 16 = 18 byte) + tên (2 + len) <= 31 => tên tối đa 11 ký tự. Đồng hồ có thể chỉ thấy
+     * gói scan response của một thiết bị, nên UUID có ở cả hai gói. includeName được tính trước từ tên adapter; nếu vẫn quá
+     * lớn thì với tham số legacy [startAdvertisingSet] ném IllegalArgumentException (các stack khác trả DATA_TOO_LARGE qua
+     * callback) -> includeName=false rồi thử lại AdvertisingSet; scan response chỉ còn UUID (18 byte), luôn hợp lệ.
+     */
+    private fun scanResponseData(): AdvertiseData =
+        AdvertiseData.Builder().setIncludeDeviceName(includeName).addServiceUuid(ParcelUuid(SERVICE_UUID)).build()
 
     private fun startLegacyAdvertising(gen: Int) {
         val adv = advertiser ?: return
@@ -452,7 +493,7 @@ class BlePeripheralServer(
             .build()
         // Gói chính: cờ (3) + UUID 128-bit (18) <= 31. Tên Bluetooth hệ thống (không đặt được tùy ý) chỉ ở scan response.
         val data = AdvertiseData.Builder().setIncludeDeviceName(false).addServiceUuid(ParcelUuid(SERVICE_UUID)).build()
-        val scan = AdvertiseData.Builder().setIncludeDeviceName(includeName).build()
+        val scan = scanResponseData()
         val cb = AdvCb(gen)
         advCallback = cb
         NavBus.logEvent("adv_start mode=fast tx=high name=$includeName")
@@ -465,7 +506,7 @@ class BlePeripheralServer(
     }
 
     /** Đảm bảo AdvertisingSet đang bật trên phần cứng; gọi dưới [lock]. */
-    private fun ensureAdvertisingEnabled(gen: Int, force: Boolean = false) {
+    private fun ensureAdvertisingEnabled(gen: Int, force: Boolean = false, reason: String = "restart") {
         if (!running || gen != generation) return
         val set = advSet
         if (set == null) {
@@ -478,6 +519,8 @@ class BlePeripheralServer(
         val now = SystemClock.elapsedRealtime()
         if (!force && lastAdvReenableAt > 0L && now - lastAdvReenableAt < MIN_ADV_REENABLE_COOLDOWN_MS) return
         lastAdvReenableAt = now
+        advEnableReason = reason
+        NavBus.logEvent("adv_enable reason=$reason")
         val h = ensureBleHandler()
         advVerifyPending?.let { h.removeCallbacks(it) }; advVerifyPending = null
         try {
@@ -493,6 +536,7 @@ class BlePeripheralServer(
             advVerifyPending = verify
             h.postDelayed(verify, ADV_ENABLE_VERIFY_MS)
         } catch (e: Exception) {
+            advEnableReason = null
             NavBus.logEvent("adv_reenable_err err=${e.javaClass.simpleName}")
             restartAdvertisingSetFreshLocked(gen, "reenable_err")
         }
@@ -525,7 +569,7 @@ class BlePeripheralServer(
             synchronized(lock) {
                 advResumePending = null
                 if (running && gen == generation && advSet != null) {
-                    ensureAdvertisingEnabled(gen, force = true)
+                    ensureAdvertisingEnabled(gen, force = true, reason = "resume")
                 }
             }
             onChange()
@@ -537,7 +581,7 @@ class BlePeripheralServer(
     private fun restartAdvertising(gen: Int, reason: String = "restart") {
         if (!running || gen != generation) return
         if (advSet != null) {
-            ensureAdvertisingEnabled(gen, force = true)
+            ensureAdvertisingEnabled(gen, force = true, reason = "restart")
             return
         }
         if (advSetStarting || advFreshPending != null) return
@@ -587,6 +631,8 @@ class BlePeripheralServer(
             synchronized(lock) {
                 if (gen != generation || advertisingSet !== advSet) return
                 val on = enabled && status == ADVERTISE_SUCCESS
+                val enableReason = advEnableReason ?: "stack"
+                if (enabled) advEnableReason = null
                 advHardwareEnabled = on
                 advertising = on
                 if (!on) {
@@ -595,7 +641,8 @@ class BlePeripheralServer(
                 } else {
                     advDisabledByController = false
                     advVerifyPending?.let { bleHandler?.removeCallbacks(it) }; advVerifyPending = null
-                    NavBus.logEvent("adv_set_enabled status=$status")
+                    NavBus.logEvent("adv_set_enabled status=$status reason=$enableReason")
+                    syncAdvertisingStateLocked(gen)
                 }
             }
             onChange()
@@ -641,7 +688,9 @@ class BlePeripheralServer(
                     startLegacyAdvertising(gen)
                     return
                 }
-                fail(gen, "quảng bá lỗi (mã $errorCode)")
+                // Đang có đồng hồ nối: không đóng GATT server
+                if (sched.subscriberCount == 0) fail(gen, "quảng bá lỗi (mã $errorCode)")
+                else NavBus.logEvent("adv_start_failed code=$errorCode kept_link=true")
             }
             onChange()
         }
@@ -699,6 +748,9 @@ class BlePeripheralServer(
                     sched.disconnect(id)
                     if (devices.isEmpty()) NavBus.linkMtu = 0
                     // Peer đã bị loại (kẹt/im lặng) thì quảng bá đã được bật lại lúc loại: không khởi động lại lần nữa.
+                    if (sched.subscriberCount == 0) {
+                        syncAdvertisingStateLocked(gen)
+                    }
                     if (known) restartAdvertising(gen, "peer_disconnect") else if (sched.subscriberCount == 0) startAdvertising(gen)
                     pump()
                 }
@@ -780,6 +832,9 @@ class BlePeripheralServer(
                     }
                     setState(gen, BleState.CONNECTED, "đã kết nối Watch S5")
                 } else {
+                    if (sched.subscriberCount == 0) {
+                        syncAdvertisingStateLocked(gen)
+                    }
                     restartAdvertising(gen, "unsubscribe")
                 }
                 updateCount()
@@ -840,7 +895,7 @@ class BlePeripheralServer(
                     is FrameCodec.Control.Keepalive -> Unit
                     is FrameCodec.Control.WatchLog -> for (line in c.lines) {
                         if (rxAt - watchLogWindowAt >= 1000L) { watchLogWindowAt = rxAt; watchLogInWindow = 0 }
-                        if (++watchLogInWindow > WATCH_LOG_MAX_PER_SEC) break
+                        if (++watchLogInWindow > WATCH_LOG_MAX_PER_SEC) { stats.watchLogDropped++; continue }
                         NavBus.logEvent("watch_log seq=${c.seq} $line")
                     }
                 }

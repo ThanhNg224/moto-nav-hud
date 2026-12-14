@@ -24,6 +24,13 @@ class LinkStatsTest {
         assertTrue(line, line.contains(" notify_p50=-1 "))
     }
 
+    @Test fun watchLogDroppedOnlyWhenNonZero() {
+        val s = LinkStats()
+        assertTrue(s.summary(), !s.summary().contains("wl_dropped"))
+        s.watchLogDropped += 3
+        assertTrue(s.summary(), s.summary().endsWith(" wl_dropped=3"))
+    }
+
     @Test fun gattStatusNames() {
         assertEquals("GATT_ERROR", LinkStats.gattStatusName(133))
         assertEquals("CONN_TIMEOUT", LinkStats.gattStatusName(8))

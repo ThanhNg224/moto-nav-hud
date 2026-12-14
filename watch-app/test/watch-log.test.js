@@ -178,3 +178,47 @@ test('persist: ghi ring vào storage (throttle 2 s, ép ghi khi force), settle x
   L._setStore(null)
   L.clear()
 })
+
+test('count(): bộ đếm không chiếm slot ring; flush() xả ngay khi link đã lên, no-op khi chưa', (t) => {
+  t.mock.timers.enable({ apis: ['Date'] })
+  cfg.DEBUG_LOG = true
+  const realLog = console.log
+  console.log = () => {}
+  try {
+    L.clear()
+    t.mock.timers.tick(20000)
+    L.count('rx.ok'); L.count('rx.ok')
+    t.mock.timers.tick(20000)
+    L.count('rx.ok')
+    assert.strictEqual(L.size(), 0)
+  } finally { console.log = realLog; cfg.DEBUG_LOG = false }
+  let n = 0
+  L.setFlusher(() => n++)
+  L.flush(); L.setFlusher(null); L.flush()
+  assert.strictEqual(n, 1)
+})
+
+test('transport: L.flush() sau hello_ack ghi log ngay, không chờ WATCH_LOG_MS', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  cfg.WATCH_LOG = true
+  cfg.WATCH_LOG_MS = 10000
+  L.clear()
+  const m = mock()
+  const tr = bleT.create({ onMessage: () => true, onStatus() {}, onLost() {} }, m.api)
+  tr.start()
+  m.onFound([{ deviceId: 'AA:BB', addressType: 'RANDOM', data: advWith() }])
+  t.mock.timers.tick(cfg.BLE_SCAN_CONNECT_SETTLE_MS)
+  m.dev.onBLEConnectionStateChange(2)
+  m.mtuOpts.success()
+  m.svcOpts.success(V2_SERVICES)
+  m.notifyOpts.success()
+  m.writeOpts.success()
+  m.dev.onBLECharacteristicChange({ characteristicUuid: DATA, characteristicValue: new Uint8Array([0x11, 2, 247, 0]).buffer })
+  for (let i = 0; i < 50; i++) { const n = m.writes.length; m.writeOpts.success(); if (m.writes.length === n) break }
+  const before = logWrites(m).length
+  L.log('ev hide', 'keep_ble=1')
+  L.flush()
+  assert.strictEqual(logWrites(m).length, before + 1)
+  assert.ok(td(logWrites(m)[before].b.slice(2)).includes('ev hide'))
+  tr.stop()
+})

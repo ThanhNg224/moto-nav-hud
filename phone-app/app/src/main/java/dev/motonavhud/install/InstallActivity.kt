@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.DocumentsContract
 import android.provider.Settings
 import android.util.Log
@@ -24,6 +25,7 @@ import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import dev.motonavhud.app.NavBus
 import dev.motonavhud.app.Palette
 import dev.motonavhud.app.Prefs
 import dev.motonavhud.app.R
@@ -381,16 +383,20 @@ class InstallActivity : Activity() {
             }
         }
         Thread({
+            val t0 = SystemClock.elapsedRealtime()
             try {
                 val out = op(f, listener)
                 Log.i(TAG, "result: $out")
+                NavBus.logEvent("install result=${out.javaClass.simpleName} from=${Prefs.watchAppVersion(this)} to=${(out as? Outcome.Installed)?.versionCode ?: (out as? Outcome.UpToDate)?.versionCode ?: 0} ms=${SystemClock.elapsedRealtime() - t0}")
                 main.post { onDone(out) }
             } catch (e: WatchException) {
                 val c = e.cause
                 Log.w(TAG, "failed: ${e.kind} ${e.message}" + if (c is java.io.IOException) " cause=${c.javaClass.simpleName}: ${c.message}" else "")
+                NavBus.logEvent("install result=fail kind=${e.kind} ms=${SystemClock.elapsedRealtime() - t0}")
                 main.post { showError(e) }
             } catch (e: Throwable) {
                 Log.w(TAG, "failed: ${e.javaClass.simpleName}", e)
+                NavBus.logEvent("install result=fail kind=${e.javaClass.simpleName} ms=${SystemClock.elapsedRealtime() - t0}")
                 main.post { showError(WatchException(FailKind.PROTOCOL, e.javaClass.simpleName, e)) }
             } finally {
                 flow = null

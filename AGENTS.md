@@ -37,6 +37,8 @@ tools/sync-rpk.sh    # bundle the watch rpk into the phone assets
 
 ## Status
 
-No independent review has passed for Phases 0–3 or the recent BLE changes, and none of it has been re-tested on devices since 0.5.6. Never claim otherwise. Details: `docs/DEVLOG.md`.
+No Codex review has ever passed (it fails to start); the BLE changes had Opus read-only reviews only. Last device run: watch 0.5.12 (code 24), cold connect 15–19 s with a 3–4 s scan window; 0.5.13 and 0.5.14 are unit-tested but not installed. Never claim otherwise. Details: `docs/DEVLOG.md`.
+
+Test traps: the install screen's top "Install on watch" is a heading (the button is at the bottom); the Oppo must be unlocked for `adb install`; stop a build chain at the first failure so a stale rpk is not bundled; MotoNav respawns after `force-stop` (notification listener), use `demo_off`.
 
 Release (merge, tag, publish) is done by the main agent only. Ask before tagging.

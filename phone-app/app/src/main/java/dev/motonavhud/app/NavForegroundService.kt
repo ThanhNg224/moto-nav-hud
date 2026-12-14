@@ -1,5 +1,7 @@
 package dev.motonavhud.app
 
+import dev.motonavhud.install.InstallActivity
+import dev.motonavhud.install.Rpk
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -158,27 +160,27 @@ class NavForegroundService : Service() {
             { gen, reason -> handler.post { onBleFailure(gen, reason) } },
         )
         transports += ble
-        val err = ble.start()
+        val startRes = ble.start()
         var btOffAtStart = false
         var transientErr: String? = null
-        if (err != null) {
-            val btDisabled = getSystemService(BluetoothManager::class.java)?.adapter?.isEnabled == false
-            val unrecoverable = err.startsWith("thiếu quyền") || err == "máy không có Bluetooth" || err == "máy không hỗ trợ BLE advertising"
-            if (unrecoverable) {
+        if (startRes is BlePeripheralServer.StartResult.Error) {
+            if (!startRes.recoverable) {
                 NavBus.autoStartGate.onBleExhausted(NavBus.mapsState.k != NavState.K_IDLE)
                 keepStopReason = true
                 markStop("error")
-                NavBus.setBle(BleState.ERROR_STOPPED, "không khởi động được: $err", err)
+                NavBus.setBle(BleState.ERROR_STOPPED, "không khởi động được: ${startRes.message}", startRes.message)
                 NavBus.changed()
                 stopSelf()
                 return
             }
-            btOffAtStart = btDisabled
-            if (!btDisabled) transientErr = err
+            btOffAtStart = startRes.btOff || getSystemService(BluetoothManager::class.java)?.adapter?.isEnabled == false
+            if (!btOffAtStart) transientErr = startRes.message
         }
         created = true
         active = true
         NavBus.logEvent("svc_start reason=${NavBus.startReason}")
+        runCatching { assets.open(InstallActivity.RPK_ASSET).use { Rpk.parse(it.readBytes()) } }
+            .onSuccess { NavBus.logEvent("bundled_rpk name=${NavBus.tok(it.versionName ?: "?")} code=${it.versionCode}") }
         when {
             btOffAtStart -> NavBus.setBle(BleState.BT_OFF, "Bluetooth đã tắt, chờ bật lại")
             transientErr != null -> onBleFailure(ble.currentGeneration, transientErr)
@@ -222,10 +224,16 @@ class NavForegroundService : Service() {
     }
 
     private fun startBle() {
-        val err = ble.start()
-        if (err == null) NavBus.setBle(BleState.STARTING, "đang khởi động BLE")
-        NavBus.changed()
-        if (err != null) onBleFailure(ble.currentGeneration, err)
+        when (val res = ble.start()) {
+            BlePeripheralServer.StartResult.Ok -> {
+                NavBus.setBle(BleState.STARTING, "đang khởi động BLE")
+                NavBus.changed()
+            }
+            is BlePeripheralServer.StartResult.Error -> {
+                NavBus.changed()
+                onBleFailure(ble.currentGeneration, res.message)
+            }
+        }
     }
 
     private fun buildNotification(s: NavBus.ServiceStatus): Notification {

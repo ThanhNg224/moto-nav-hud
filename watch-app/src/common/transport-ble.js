@@ -9,6 +9,10 @@ var L = require('./log.js')
 var P = require('./status.js')
 var F = require('./frame.js')
 
+// Phiên bản app (system.app getInfo); thiếu API (test/máy khác) -> không ghi dòng 'boot'
+var bootLogged = false   // dòng boot chỉ ghi một lần mỗi tiến trình
+function appInfo() { try { return require('@system.app').getInfo() } catch (e) { return null } }
+
 var SERVICE = '6e4f0001-b5a3-f393-e0a9-e50e24dcca9e'
 var SKIP_WAIT_MS = 1200
 var VFAIL_TTL_MS = 60000   // biến thể quét đã fail được thử lại sau ngần này
@@ -63,6 +67,65 @@ function advHasService(data) {
   return false
 }
 
+// Chẩn đoán cửa sổ quét không khớp: phân loại gói KHÔNG khớp (chỉ loại AD, không đọc nội dung/địa chỉ/tên)
+var STRONG_RSSI = -75
+function adTypes(data) {
+  var t = []
+  if (!data) return t
+  var b = data instanceof Uint8Array ? data : new Uint8Array(data)
+  var i = 0
+  while (i < b.length) {
+    var len = b[i]
+    if (len === 0) { i++; continue }
+    if (i + 1 + len > b.length) break
+    t.push(b[i + 1])
+    i += len + 1
+  }
+  return t
+}
+function dataLen(data) { return data ? (data.byteLength != null ? data.byteLength : (data.length || 0)) : 0 }
+// 'noadv' | 'nameonly' (có tên, không có danh sách UUID) | 'uuid16' | 'other'
+function classifyAdv(data) {
+  if (!dataLen(data)) return 'noadv'
+  var t = adTypes(data), name = false, u16 = false, u128 = false
+  for (var i = 0; i < t.length; i++) {
+    if (t[i] === 0x08 || t[i] === 0x09) name = true
+    else if (t[i] === 0x02 || t[i] === 0x03) u16 = true
+    else if (t[i] === 0x06 || t[i] === 0x07) u128 = true
+  }
+  if (!t.length) return 'noadv'
+  if (u128) return 'other'
+  if (u16) return 'uuid16'
+  return name ? 'nameonly' : 'other'
+}
+function newTally() { return { noadv: 0, nameonly: 0, uuid16: 0, other: 0, strong: 0, top: [] } }
+// r: kết quả quét KHÔNG khớp; giữ tối đa 2 gói mạnh nhất (rssi) để ghi loại AD
+function tally(h, r) {
+  var c = classifyAdv(r && r.data)
+  h[c]++
+  var rssi = r && typeof r.rssi === 'number' ? r.rssi : -999
+  if (rssi >= STRONG_RSSI) h.strong++
+  var e = { rssi: rssi, types: adTypes(r && r.data).slice(0, 12), len: dataLen(r && r.data), id: r && r.deviceId }
+  var top = h.top
+  // cùng deviceId chỉ giữ gói mạnh nhất (id chỉ dùng để khử trùng, không bao giờ ghi ra log)
+  if (e.id != null) {
+    for (var d = 0; d < top.length; d++) {
+      if (top[d].id === e.id) { if (rssi <= top[d].rssi) return; top.splice(d, 1); break }
+    }
+  }
+  top.push(e)
+  top.sort(function (a, b) { return b.rssi - a.rssi })
+  if (top.length > 2) top.length = 2
+}
+function hex2(n) { return (n < 16 ? '0' : '') + n.toString(16) }
+function tallyLines(win, seen, h, withTop) {
+  var out = ['scan w=' + win + ' seen=' + seen + ' na=' + h.noadv + ' nm=' + h.nameonly + ' u16=' + h.uuid16 + ' ot=' + h.other + ' st=' + h.strong]
+  for (var i = 0; withTop && i < h.top.length; i++) {
+    out.push('scan top w=' + win + ' n=' + (i + 1) + ' len=' + h.top[i].len + ' types=' + (h.top[i].types.map(hex2).join(',') || '-'))
+  }
+  return out
+}
+
 // Kết quả có được nhận không: bắt buộc có UUID trong cấu trúc AD (S5 không lọc hệ thống; kết quả không dữ liệu bị loại)
 function acceptResult(r) {
   return !!(r && r.data && advHasService(r.data))
@@ -105,8 +168,10 @@ function create(cb, api, memory, store) {
   var triedV = {}    // biến thể đã chạy hết hạn quét mà không khớp máy nào
   var scanTok = 0
   var seen = 0
+  var zeroSeen = 0   // số cửa sổ quét liên tiếp seen === 0 (đổi biến thể khi >= 2)
   var beginAt = 0
   var attempts = 0
+  var win = 0        // số cửa sổ quét từ lần link-up gần nhất (quyết định log gọn)
   var phase = ''     // 'scan' khi đang quét (ticker chỉ cập nhật dòng quét)
   var connType = null
   var connId = ''
@@ -116,6 +181,7 @@ function create(cb, api, memory, store) {
   var stAt = 0         // ms từ connect() tới sự kiện cuối
   var ticker = null
   var matched = 0
+  var tl = newTally()
   // v2
   var proto = ''         // 'v1' | 'v2' của link hiện tại
   var direct = false     // attempt hiện tại nối thẳng tới điện thoại đã nhớ (không quét)
@@ -296,7 +362,9 @@ function create(cb, api, memory, store) {
   function ascii(x) { return hud.foldDiacritics(String(x)).replace(/\s+/g, '_').replace(/[^\x21-\x7e]/g, '?') }
   function scheduleRetry(why, kind, errCode) {
     var aw = ascii(why)
-    L.log('close', 'why=' + aw, 'kind=' + (kind || 'retry'), 'code=' + (errCode == null ? '-' : errCode), 'gotFrame=' + (gotFrame ? 1 : 0), 'proto=' + (proto || '-'), 'run=' + (running ? 1 : 0))
+    // cửa sổ scan_sleep không khớp từ w>3: bỏ close/retry (đã có dòng 'scan w=' mỗi 5 cửa sổ), tránh tràn ring
+    var quiet = kind === 'scan_sleep' && win > 3
+    if (!quiet) L.log('close', 'why=' + aw, 'kind=' + (kind || 'retry'), 'code=' + (errCode == null ? '-' : errCode), 'gotFrame=' + (gotFrame ? 1 : 0), 'proto=' + (proto || '-'), 'run=' + (running ? 1 : 0))
     closeAttempt(aw)
     // Mọi thất bại trước frame đầu tiên: đẩy địa chỉ xuống CUỐI skip (LRU: đầu mảng = thử lâu nhất)
     if (!gotFrame && curAddr) {
@@ -319,14 +387,14 @@ function create(cb, api, memory, store) {
     direct = false
     proto = ''
     if (!running) return
-    var wait = kind === 'scan_sleep' ? (cfg.BLE_SCAN_SLEEP_MS || 1500) : backoffFor(kind, errCode, retry)
+    var wait = kind === 'scan_sleep' ? (cfg.BLE_SCAN_SLEEP_MS || 300) : backoffFor(kind, errCode, retry)
     retry++
     lastWhy = why
     phase = ''
     setPhase(String(errCode) === P.BT_OFF_CODE ? P.PHASE.BT_OFF
       : (kind === 'search' || kind === 'scan_sleep' ? P.PHASE.SEARCHING : (kind === 'error' ? P.PHASE.ERROR : P.PHASE.RETRYING)), errCode)
-    L.log('retry', aw, 'backoff=' + wait + 'ms n=' + retry)
-    L.persist(true)
+    if (!quiet) L.log('retry', aw, 'backoff=' + wait + 'ms n=' + retry)
+    if (!quiet) L.persist(true)
     diag()
     status(why + ' thử lại ' + Math.round(wait / 1000) + 's')
     if (retryTimer) clearTimeout(retryTimer)
@@ -408,7 +476,7 @@ function create(cb, api, memory, store) {
           var fresh = null, again = null, againRank = Infinity
           for (var n = 0; n < results.length; n++) {
             seen++
-            if (!acceptResult(results[n])) continue
+            if (!acceptResult(results[n])) { tally(tl, results[n]); continue }
             var id = norm(results[n].deviceId)
             if (cfg.BLE_PINNED_ADDRESS && id !== norm(cfg.BLE_PINNED_ADDRESS)) continue   // bị pin loại: không tính là khớp
             matched++
@@ -440,12 +508,14 @@ function create(cb, api, memory, store) {
       // Mọi chiến lược đều bắt buộc khớp service UUID trong dữ liệu quảng bá
       matchInfo = ''
       attempts++
+      win++
       beginAt = Date.now()
       // startBLEScan fail/throw: thử NGAY biến thể kế tiếp (không backoff)
       var launch = function (v) {
         curV = v
         seen = 0
         matched = 0
+        tl = newTally()
         held = null
         heldRank = Infinity
         scanAt = Date.now()
@@ -454,12 +524,19 @@ function create(cb, api, memory, store) {
         skipTimer = setTimeout(sguard(function () { if (!found && held) choose(held) }), SKIP_WAIT_MS)
         clearWatchdog()
         watchdog = setTimeout(sguard(function () {
-          L.log('scan deadline', 'seen=' + seen, 'matched=' + matched)
+          // histogram đầy đủ cho w<=3 (kèm 'scan top' khi w<=2), sau đó chỉ 1 dòng mỗi 5 cửa sổ
+          if (matched === 0 && (win <= 3 || win % 5 === 0)) {
+            var tls = tallyLines(win, seen, tl, win <= 2)
+            if (win > 3) tls[0] += ' v=' + VARIANTS[curV].id
+            for (var q = 0; q < tls.length; q++) L.log(tls[q])
+          }
           if (held) { choose(held); return }
           if (matched === 0) {
-            // Chỉ đổi biến thể khi scanner KHÔNG trả về thiết bị nào (seen === 0);
+            // Chỉ đổi biến thể sau 2 cửa sổ liên tiếp scanner KHÔNG trả về thiết bị nào (seen === 0);
             // nếu seen > 0 nghĩa là scanner hiện tại (V3) vẫn hoạt động tốt, chỉ là điện thoại chưa phát BLE.
-            if (seen === 0) {
+            if (seen > 0) zeroSeen = 0
+            else if (++zeroSeen >= 2) {
+              zeroSeen = 0
               triedV[VARIANTS[curV].id] = true
               var nv = nextV(curV)
               if (nv >= 0) curV = nv
@@ -470,7 +547,7 @@ function create(cb, api, memory, store) {
         }), cfg.BLE_SCAN_BURST_MS || cfg.BLE_FIRST_FRAME_MS)
         var id = VARIANTS[v].id
         var tok = ++scanTok
-        L.log('scan start', 'V' + id, 'attempt=' + attempts)
+        if (win <= 3) L.log('scan start', 'V' + id, 'attempt=' + attempts)
         var o = { filters: VARIANTS[v].filters() }
         var failed = function (why) {
           if (tok !== scanTok) return
@@ -559,7 +636,7 @@ function create(cb, api, memory, store) {
     L.count(ok ? 'rx.ok' : 'rx.drop')
     if (!ok) return
     if (!gotFrame) {
-      gotFrame = true; retry = 0; skip = []; triedV = {}; directTried = false
+      gotFrame = true; win = 0; zeroSeen = 0; retry = 0; skip = []; triedV = {}; directTried = false
       ev.up++
       if (direct) ev.directOk++
       mem.peer = { id: connId, addressType: connType }
@@ -648,7 +725,11 @@ function create(cb, api, memory, store) {
       L.log('ev hello_ack', 'ver=' + c.version, 'mtu=' + c.mtu)
       L.settle()
       kaLoop()
-      if (cfg.WATCH_LOG) { logOn = true; pumpWrite(); logLoop(my) }
+      if (cfg.WATCH_LOG) {
+        var ai = appInfo()
+        if (ai && !bootLogged) { bootLogged = true; L.log('boot', 'app=' + ai.versionName, 'code=' + ai.versionCode, 'ble_keep=' + cfg.BLE_KEEP_ON_HIDE) }
+        logOn = true; L.setFlusher(pumpWrite); pumpWrite(); logLoop(my)
+      }
     }
     function kaLoop() {
       kaTimer = setTimeout(guard(my, function () {
@@ -746,6 +827,7 @@ function create(cb, api, memory, store) {
       loadTok++
       L.log('ble stop', 'running=' + (running ? 1 : 0), 'gotFrame=' + (gotFrame ? 1 : 0))
       L.persist(true)
+      L.setFlusher(null)
       running = false
       phase = ''
       stopTicker()
@@ -760,4 +842,4 @@ function create(cb, api, memory, store) {
   }
 }
 
-module.exports = { create: create, advHasService: advHasService, acceptResult: acceptResult, backoffFor: backoffFor, CTRL_CHAR: CTRL_CHAR, DATA_CHAR: DATA_CHAR }
+module.exports = { create: create, advHasService: advHasService, classifyAdv: classifyAdv, newTally: newTally, tally: tally, tallyLines: tallyLines, acceptResult: acceptResult, backoffFor: backoffFor, CTRL_CHAR: CTRL_CHAR, DATA_CHAR: DATA_CHAR }

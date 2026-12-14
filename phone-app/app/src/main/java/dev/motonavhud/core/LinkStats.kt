@@ -13,6 +13,7 @@ class LinkStats(private val maxSamples: Int = 2000) {
     var keepaliveDrops = 0
     var rejected = 0
     var crcErrors = 0
+    var watchLogDropped = 0
     val disconnectStatus = sortedMapOf<Int, Int>()
     private val notifyMs = ArrayList<Long>()
     private val rttMs = ArrayList<Long>()
@@ -38,7 +39,8 @@ class LinkStats(private val maxSamples: Int = 2000) {
             "stall_drops=$stallDrops ka_drops=$keepaliveDrops rejected=$rejected crc_err=$crcErrors " +
             "notify_n=${notifyMs.size} notify_p50=${percentile(notifyMs, 50)} notify_p95=${percentile(notifyMs, 95)} " +
             "rtt_n=${rttMs.size} rtt_p50=${percentile(rttMs, 50)} rtt_p95=${percentile(rttMs, 95)} " +
-            "reconnect_n=${reconnectMs.size} reconnect_p50=${percentile(reconnectMs, 50)} reconnect_p95=${percentile(reconnectMs, 95)}"
+            "reconnect_n=${reconnectMs.size} reconnect_p50=${percentile(reconnectMs, 50)} reconnect_p95=${percentile(reconnectMs, 95)}" +
+            if (watchLogDropped > 0) " wl_dropped=$watchLogDropped" else ""
     }
 
     companion object {

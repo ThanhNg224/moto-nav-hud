@@ -221,6 +221,34 @@ test('BLE: không có frame trong 8 s => retry, backoff chỉ reset sau frame h�
   tr.stop()
 })
 
+test('BLE: cửa sổ quét đếm lại từ link-up: sau khi rớt nối, w=1..3 log đầy đủ trở lại', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  const L = require('../src/common/log.js')
+  const wl = cfg.WATCH_LOG; cfg.WATCH_LOG = true
+  try {
+    while (L.take(100000) != null) {}
+    const m = mockBle()
+    const tr = bleT.create({ onMessage: () => true, onStatus() {}, onLost() {} }, m.api)
+    tr.start()
+    m.onFound([{ deviceId: 'AA:BB', data: advWith([]) }])
+    t.mock.timers.tick(cfg.BLE_SCAN_CONNECT_SETTLE_MS)
+    m.dev.onBLEConnectionStateChange(2)
+    m.mtuOpts.success({})
+    m.svcOpts.success([{ serviceUuid: SVC, characteristics: [{ characteristicUuid: CH }] }])
+    m.notifyOpts.success()
+    m.dev.onBLECharacteristicChange({ characteristicUuid: CH, characteristicValue: enc(base) })
+    m.dev.onBLEConnectionStateChange(0) // rớt nối sau first frame
+    while (L.take(100000) != null) {}
+    t.mock.timers.tick(1000) // backoff -> quét lại
+    for (let i = 0; i < 5; i++) t.mock.timers.tick(cfg.BLE_SCAN_BURST_MS + cfg.BLE_SCAN_SLEEP_MS)
+    const out = (L.take(100000) || '').split('\n').map((l) => l.replace(/^-?\d+ /, ''))
+    for (const w of [1, 2, 3]) assert.ok(out.some((l) => l.startsWith('scan w=' + w + ' ')), 'w=' + w)
+    assert.ok(out.filter((l) => l.startsWith('scan start')).length >= 3)
+    assert.ok(!out.some((l) => l.startsWith('scan w=4 ')))
+    tr.stop()
+  } finally { cfg.WATCH_LOG = wl }
+})
+
 test('interconnect: callback muộn sau stop() bị bỏ; mất nối báo onLost', (t) => {
   t.mock.timers.enable({ apis: ['setInterval'] })
   const conn = { getReadyState(o) { conn.rs = o } }
@@ -366,6 +394,9 @@ test('BLE: UUID chỉ khớp trong AD 0x06/0x07, không khớp trong manufacture
 
 test('BLE: mọi thất bại trước frame đầu (connect.fail, state 0 sau 1, svc fail) đưa máy vào skip; ưu tiên máy chưa thử trong batch', (t) => {
   t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] })
+  const oldBurst = cfg.BLE_SCAN_BURST_MS
+  cfg.BLE_SCAN_BURST_MS = 4000 // các tick cố định bên dưới giả định cửa sổ 4 s
+  t.after(() => { cfg.BLE_SCAN_BURST_MS = oldBurst })
   const m = mockBle()
   const tr = bleT.create({ onMessage: () => false, onStatus() {}, onLost() {} }, m.api)
   const peers = () => m.log.filter((l) => l[0] === 'connect').map((l) => l[1])
@@ -433,7 +464,7 @@ test('BLE: biến thể quét fail tạm thời hết hạn theo thời gian; sw
   t.mock.timers.tick(cfg.BLE_SCAN_SLEEP_MS)
   assert.notStrictEqual(scans()[2], JSON.stringify([{}]))
   t.mock.timers.tick(70000) // quá TTL: V3 đủ điều kiện trở lại
-  for (let i = 0; i < 6; i++) t.mock.timers.tick(15000)
+  for (let i = 0; i < 12; i++) t.mock.timers.tick(15000)
   assert.ok(scans().slice(2).includes(JSON.stringify([{}])))
   tr.stop()
 })
@@ -547,17 +578,22 @@ test('BLE: pin loại không tính matched; seen > 0 giữ nguyên V3 (không nh
   const tr = bleT.create({ onMessage: () => false, onStatus() {}, onLost() {} }, m.api)
   const scans = () => m.log.filter((l) => l[0] === 'scan').map((l) => l[1])
   const old = cfg.BLE_PINNED_ADDRESS
+  const oldBurst = cfg.BLE_SCAN_BURST_MS
   cfg.BLE_PINNED_ADDRESS = 'CC:DD'
+  cfg.BLE_SCAN_BURST_MS = 10000 // phần fallback 7.9 s/7 s bên dưới giả định cửa sổ 10 s
   try {
     tr.start()
     m.onFound([{ deviceId: 'AA:BB', data: advWith([]) }]) // seen=1, pin loại => matched=0
     t.mock.timers.tick(cfg.BLE_SCAN_BURST_MS)
     t.mock.timers.tick(cfg.BLE_SCAN_SLEEP_MS)
     assert.strictEqual(scans()[1], scans()[0]) // scanner vẫn thấy thiết bị => giữ V3 để nối ngay khi ĐT phát BLE
-    // Nếu 1 lượt quét không thấy thiết bị nào (seen === 0) mới đổi sang biến thể kế tiếp (V4 = [])
+    // seen === 0 chỉ 1 cửa sổ chưa đủ: vẫn giữ V3; 2 cửa sổ liên tiếp seen === 0 mới đổi sang biến thể kế tiếp (V4 = [])
     t.mock.timers.tick(cfg.BLE_SCAN_BURST_MS)
     t.mock.timers.tick(cfg.BLE_SCAN_SLEEP_MS)
-    assert.strictEqual(scans()[2], '[]')
+    assert.strictEqual(scans()[2], scans()[0])
+    t.mock.timers.tick(cfg.BLE_SCAN_BURST_MS)
+    t.mock.timers.tick(cfg.BLE_SCAN_SLEEP_MS)
+    assert.strictEqual(scans()[3], '[]')
     tr.stop()
     // fallback sau 7.9 s vẫn được nguyên hạn quét
     cfg.BLE_PINNED_ADDRESS = ''
@@ -568,7 +604,7 @@ test('BLE: pin loại không tính matched; seen > 0 giữ nguyên V3 (không nh
     t.mock.timers.tick(7000)
     assert.strictEqual(scans().length, n) // chưa hết hạn của fallback
     tr.stop()
-  } finally { cfg.BLE_PINNED_ADDRESS = old }
+  } finally { cfg.BLE_PINNED_ADDRESS = old; cfg.BLE_SCAN_BURST_MS = oldBurst }
 })
 
 test('BLE: mọi startBLEScan ném lỗi => không báo quét/watchdog', (t) => {

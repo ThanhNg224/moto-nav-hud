@@ -27,8 +27,8 @@ module.exports = {
   // Chờ callback setBLEMtuSize tối đa ngần này ms rồi mới khám phá service
   BLE_MTU_WAIT_MS: 1500,
   BLE_FIRST_FRAME_MS: 8000,
-  BLE_SCAN_BURST_MS: 10000,
-  BLE_SCAN_SLEEP_MS: 1500,
+  BLE_SCAN_BURST_MS: 3000,
+  BLE_SCAN_SLEEP_MS: 300,
   BLE_SCAN_CONNECT_SETTLE_MS: 25,
   // Hạn cho một lần nối và cho bước thiết lập (MTU tối đa 1,5 s + getServices 4-4.8 s trên S5)
   BLE_CONNECT_TIMEOUT_MS: 8000,
@@ -40,8 +40,8 @@ module.exports = {
   // Chu kỳ ghi KEEPALIVE và số phản hồi lỡ liên tiếp trước khi nối lại
   BLE_KEEPALIVE_MS: 3000,
   BLE_KEEPALIVE_MISS: 3,
-  // Nối thẳng tới điện thoại đã nhận tin gần nhất (bỏ quét); thất bại thì xóa peer và quét ngay (0 ms)
-  BLE_DIRECT_CONNECT: true,
+  // Nối thẳng tới điện thoại đã nhận tin gần nhất (bỏ quét): tắt mặc định vì Android xoay địa chỉ BLE (RPA)
+  BLE_DIRECT_CONNECT: false,
   BLE_DIRECT_CONNECT_MS: 1200,
   // Ghim địa chỉ BLE của điện thoại (vd 'AA:BB:CC:DD:EE:FF'); '' = nhận máy đầu tiên khớp service
   BLE_PINNED_ADDRESS: '',
